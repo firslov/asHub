@@ -488,8 +488,18 @@ function createBrowserPages({
               throw Error('Page changed. Observe again.');
           };
           check();
-          if (req.op === 'open' || req.op === 'observe')
-            return await snapshot(p, check, active, req.references !== false);
+          if (req.op === 'open' || req.op === 'observe') {
+            const references = req.references !== false;
+            try {
+              return await snapshot(p, check, active, references);
+            } catch (error) {
+              if (req.op !== 'observe' || !references || error.code !== 'BROWSER_AX_TIMEOUT') throw error;
+              // Retry only an explicit read on the same page. The first read
+              // cannot publish refs after timing out; action reads keep their own budget.
+              check();
+              return await snapshot(p, check, active, references);
+            }
+          }
           if (req.op === 'download' && p.downloadNeedsReset)
             throw Error('The previous download may still produce additional files. Reopen this page with browser_open before another download; unsaved page edits will be lost.');
           const writing = req.op === 'fill' || req.op === 'write';

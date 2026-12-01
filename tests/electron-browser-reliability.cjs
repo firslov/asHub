@@ -62,17 +62,17 @@ app.whenReady().then(async () => {
     const open = () => pages.run({op:'open', url});
     const observe = () => pages.run({op:'observe'});
     const js = code => guest.executeJavaScript(code);
-    function holdAX(method = 'Accessibility.getFullAXTree', skip = 0) {
-      let release, entered;
+    function holdAX(method = 'Accessibility.getFullAXTree', skip = 0, count = 1) {
+      let release, entered, attempts = 0;
       const seen = new Promise(resolve => { entered = resolve; });
       const gate = new Promise(resolve => { release = resolve; });
       intercept = name => {
         if (name !== method || skip-- > 0) return;
-        intercept = undefined;
+        if (++attempts >= count) intercept = undefined;
         entered();
         return gate;
       };
-      return { release, seen };
+      return { release, seen, attempts: () => attempts };
     }
     if (enabled('ax')) {
       const first = holdAX();
@@ -80,13 +80,22 @@ app.whenReady().then(async () => {
       finally { first.release(); }
       assert(service.status(id), 'snapshot timeout should leave successfully loaded page open');
       const late = holdAX();
+      const pageId = service.status(id).pageId;
       let current;
       try {
-        await assert.rejects(bounded(observe()), /accessibility.*timed out/i);
-        current = await observe();
+        const before = approvals;
+        current = await bounded(observe());
+        assert.equal(late.attempts(), 1);
+        assert.equal(approvals, before, 'retrying observation must not request approval');
+        assert.equal(service.status(id).pageId, pageId, 'retrying observation must not reopen the page');
       } finally { late.release(); }
       await sleep(50);
       await pages.run({op:'click', ref:find(current,'Count')});
+      const stalled = holdAX('Accessibility.getFullAXTree', 0, 2);
+      try {
+        await assert.rejects(bounded(observe()), /accessibility.*timed out/i);
+        assert.equal(stalled.attempts(), 2, 'a persistent stall is only retried once');
+      } finally { stalled.release(); }
       const cancelled = holdAX();
       const abort = new AbortController();
       try {

@@ -143,10 +143,16 @@ test('a known project-root mismatch reports project_root before approval or disp
 
 test('a deadline before dispatch is not a cancellation', { timeout: 2000 }, async t => {
   const { host, workflow, state } = fixture(t);
-  host.catalog = () => new Promise(() => {});
+  const entered = Promise.withResolvers();
+  host.catalog = () => { entered.resolve(); return new Promise(() => {}); };
+  const deadline = new AbortController();
   const events = [];
-  const result = await workflow.tool.execute(args, undefined, { signal: AbortSignal.timeout(5),
+  const pending = workflow.tool.execute(args, undefined, { signal: deadline.signal,
     onDispatch: () => events.push('dispatch'), reportNotStarted: code => events.push(code) });
+  // Deliver the deadline during the catalog wait, without depending on an unref'ed timer.
+  await entered.promise;
+  deadline.abort(new DOMException('Pre-dispatch deadline', 'TimeoutError'));
+  const result = await pending;
   assert.equal(result.isError, true);
   assert.deepEqual(unpack(result), { state: 'timed_out', error: 'Python workflow timed out.' });
   assert.deepEqual(events, ['timed_out']);

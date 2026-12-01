@@ -56,33 +56,38 @@ test('optional hunks can share required hunks and be toggled or removed in a reu
 });
 
 test('build skips excluded TS inputs and leaves no old modules, assets, or kernel specs in dist', t => {
-  const { root, write, exists } = fixture(t);
+  const { root, write, read, exists } = fixture(t);
   write('tsconfig.json', JSON.stringify({ compilerOptions: { module: 'ES2022', rootDir: 'src', outDir: 'dist', types: [] }, include: ['src/**/*.ts'] }));
   write('src/main.ts', 'export const value = 1;');
+  const workflows = ['workflows/debug-workflow.py', 'workflows/python-workflow.py'];
+  for (const workflow of workflows) write(`src/${workflow}`, fs.readFileSync(path.join(__dirname, '../src', workflow)));
   write('src/builtin-plugins/sample/integration.ts', 'export const integration = 1;');
   write('src/builtin-plugins/sample/assets/sample.txt', 'asset');
   write('src/builtin-plugins/sample/kernel-patches/runtime.json', '{}');
-  write('examples/extensions/desktop-control/tsconfig.json', JSON.stringify({ compilerOptions: { types: [] }, files: ['index.ts'] }));
-  write('examples/extensions/desktop-control/index.ts', 'export {};');
   for (const file of ['build.cjs', 'builtin-integrations.cjs']) {
     write(`scripts/${file}`, fs.readFileSync(path.join(__dirname, '../scripts', file)));
   }
   fs.mkdirSync(path.join(root, 'node_modules'));
   fs.symlinkSync(path.dirname(require.resolve('typescript/package.json')), path.join(root, 'node_modules/typescript'), 'junction');
-  const run = exclude => spawnSync(process.execPath, ['scripts/build.cjs'], {
+  const run = (exclude, ...flags) => spawnSync(process.execPath, ['scripts/build.cjs', ...flags], {
     cwd: root, env: { ...process.env, ASHUB_EXCLUDE_INTEGRATIONS: exclude }, encoding: 'utf8',
   });
   const integration = 'dist/builtin-plugins/sample';
+  const typecheck = run('', '--noEmit');
+  assert.equal(typecheck.status, 0, typecheck.stderr);
+  assert(!exists('dist'));
   let result = run('');
   assert.equal(result.status, 0, result.stderr);
   assert(exists(`${integration}/integration.js`));
   assert(exists(`${integration}/assets/sample.txt`));
   assert(!exists(`${integration}/kernel-patches`));
+  for (const workflow of workflows) assert.equal(read(`dist/${workflow}`), read(`src/${workflow}`));
   write('src/builtin-plugins/sample/integration.ts', 'import { onlyOptional } from "not-installed"; export { onlyOptional };');
   write('dist/former-core-integration.js', 'stale output');
   result = run('sample');
   assert.equal(result.status, 0, result.stderr);
   assert(exists('dist/main.js'));
+  for (const workflow of workflows) assert.equal(read(`dist/${workflow}`), read(`src/${workflow}`));
   assert(!exists(integration));
   assert(!exists('dist/former-core-integration.js'));
   write('src/main.ts', 'export * from "./builtin-plugins/sample/integration.js";');

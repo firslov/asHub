@@ -1,5 +1,17 @@
 import type { ConversationAccess } from "./bridges/types.js";
 import type { ToolDefinition } from "agent-sh";
+import { unicodeSlice } from "./unicode.js";
+
+function taskPageContent(page: unknown) {
+  // The access layer already pages text at 8,000 UTF-16 units. With a bounded
+  // error preview, even worst-case JSON escaping leaves the page readable
+  // under the kernel's 100 KB cap without changing offsets or stored data.
+  if (page && typeof page === "object" && "error" in page &&
+      typeof page.error === "string" && page.error.length > 1000) {
+    return JSON.stringify({ ...page, error: unicodeSlice(page.error, 0, 1000), errorTruncated: true });
+  }
+  return JSON.stringify(page);
+}
 
 export function conversationTools(access: ConversationAccess): ToolDefinition[] {
   const tools: ToolDefinition[] = ["list", "read", "send"].map(action => ({
@@ -38,7 +50,7 @@ export function conversationTools(access: ConversationAccess): ToolDefinition[] 
       try {
         const a = args as { id: string; offset?: number; waitMs?: number };
         ctx?.signal?.throwIfAborted();
-        return { content: JSON.stringify(await access.task(a.id, a.offset ?? 0, a.waitMs ?? 0, ctx?.signal)), exitCode: 0, isError: false };
+        return { content: taskPageContent(await access.task(a.id, a.offset ?? 0, a.waitMs ?? 0, ctx?.signal)), exitCode: 0, isError: false };
       } catch (e) { return { content: String(e), exitCode: 1, isError: true }; }
     },
   });

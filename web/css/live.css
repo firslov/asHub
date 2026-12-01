@@ -349,6 +349,8 @@ body.exiting .app {
 
 .app {
   --sidebar-w: 260px;
+  --drawer-reserve: var(--drawer-w);
+  --drawer-gutter: var(--space-3);
   display: grid;
   grid-template-columns: var(--sidebar-w) 1fr;
   grid-template-rows: auto 1fr;
@@ -985,7 +987,7 @@ terminal-view .xterm-viewport { background-color: transparent !important; }
 }
 
 /* Subagent id badge appended on completion (resume reference, e.g. #sa1). */
-.subagent-id {
+.subagent-id, .subagent-usage-badge {
   color: var(--text-faint);
   font-size: var(--fs-xs);
   flex-shrink: 0;
@@ -1239,35 +1241,35 @@ terminal-view .xterm-viewport { background-color: transparent !important; }
 .app.archive-open .live-wrap .terminal,
 .app.tree-open .live-wrap .terminal,
 .app.sa-open .live-wrap .terminal {
-  margin-right: calc(var(--space-3) + var(--drawer-w));
+  margin-right: calc(var(--drawer-gutter) + var(--drawer-reserve));
 }
 /* both ctx+files open */
 .app.ctx-open.files-open .live-wrap .terminal {
-  margin-right: calc(var(--space-3) + 2 * var(--drawer-w));
+  margin-right: calc(var(--drawer-gutter) + 2 * var(--drawer-reserve));
 }
 /* ctx + subagent open */
 .app.ctx-open.sa-open:not(.files-open) .live-wrap .terminal {
-  margin-right: calc(var(--space-3) + 2 * var(--drawer-w));
+  margin-right: calc(var(--drawer-gutter) + 2 * var(--drawer-reserve));
 }
 /* files + subagent open */
 .app.files-open.sa-open:not(.ctx-open) .live-wrap .terminal {
-  margin-right: calc(var(--space-3) + 2 * var(--drawer-w));
+  margin-right: calc(var(--drawer-gutter) + 2 * var(--drawer-reserve));
 }
 /* all three open: ctx + files + subagent */
 .app.ctx-open.files-open.sa-open .live-wrap .terminal {
-  margin-right: calc(var(--space-3) + 3 * var(--drawer-w));
+  margin-right: calc(var(--drawer-gutter) + 3 * var(--drawer-reserve));
 }
 /* tree + subagent open */
 .app.tree-open.sa-open:not(.ctx-open):not(.files-open) .live-wrap .terminal {
-  margin-right: calc(var(--space-3) + 2 * var(--drawer-w));
+  margin-right: calc(var(--drawer-gutter) + 2 * var(--drawer-reserve));
 }
 /* tree + ctx open */
 .app.ctx-open.tree-open:not(.files-open):not(.sa-open) .live-wrap .terminal {
-  margin-right: calc(var(--space-3) + 2 * var(--drawer-w));
+  margin-right: calc(var(--drawer-gutter) + 2 * var(--drawer-reserve));
 }
 /* tree + files open */
 .app.files-open.tree-open:not(.ctx-open):not(.sa-open) .live-wrap .terminal {
-  margin-right: calc(var(--space-3) + 2 * var(--drawer-w));
+  margin-right: calc(var(--drawer-gutter) + 2 * var(--drawer-reserve));
 }
 
 .title-bar {

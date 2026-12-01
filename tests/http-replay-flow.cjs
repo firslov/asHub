@@ -234,6 +234,109 @@ test('cold tree recovery and branch switch replay keep model context out of chat
     switched:[{query:`${otherText} `,images:[{data:'AA==',mimeType:'image/png'}],entryId:otherLeaf}]}); // preserve existing multimodal text spacing
 });
 
+const deletionScenarios=[
+  ['deleting a lazy session during replay startup ends only its single-session HTTP stream', 'lazy-one'],
+  ['deleting an attached session detaches only that tab from desktop SSE', 'attached'],
+  ['deleting both sessions before lazy attachment ends desktop SSE', 'lazy-both'],
+];
+for (const [name,scenario] of deletionScenarios) test(name, {timeout:12000}, async t => {
+  const token='local-replay-fixture';
+  const e=env();
+  e.context.process.env.ASHUB_TOKEN=token;
+  const h=e.hub(), sessions=new Map();
+  const opts={host:'127.0.0.1',port:0,webRoot:path.join(root,'web'),makeBridge:o=>new Bridge(o)};
+  const doomedDir=path.join(e.dir,'doomed');
+  fs.mkdirSync(doomedDir);
+  const doomed=await h.createSession(sessions,opts,doomedDir);
+  const survivor=await h.createSession(sessions,opts,e.dir);
+  assert.equal((await h.shutdownHub(undefined,sessions)).length,0);
+
+  let enteredReady, releaseReady;
+  const readyEntered=new Promise(resolve=>{enteredReady=resolve;});
+  const readyGate=new Promise(resolve=>{releaseReady=resolve;});
+  let starts=0;
+  const hub=h.startHub({...opts,makeBridge:o=>{
+    starts++;
+    const bridge=new Bridge(o);
+    if(scenario==='lazy-both' || (scenario==='lazy-one' && o.cwd===doomedDir)) {
+      bridge.ready=()=>{enteredReady();return readyGate;};
+    }
+    return bridge;
+  }});
+  const abort=new AbortController();
+  t.after(()=>{abort.abort();releaseReady();return hub.shutdown();});
+  await once(hub.server,'listening');
+  assert.equal(starts,0,'restored sessions should be lazy');
+  const base=`http://127.0.0.1:${hub.server.address().port}`;
+  const headers={authorization:`Bearer ${token}`};
+  const request=(url,init={})=>fetch(base+url,{signal:AbortSignal.any([abort.signal,AbortSignal.timeout(5000)]),headers,...init});
+  async function* frames(response) {
+    const decoder=new TextDecoder();
+    let pending='';
+    for await (const chunk of response.body) {
+      pending+=decoder.decode(chunk,{stream:true});
+      let index;
+      while((index=pending.indexOf('\n\n'))>=0) {
+        const line=pending.slice(0,index).split('\n').find(line=>line.startsWith('data: '));
+        pending=pending.slice(index+2);
+        if(line) yield JSON.parse(line.slice(6));
+      }
+    }
+  }
+  const subscribe=async subs=>{
+    const response=await request(`/events?subs=${subs}`);
+    assert.equal(response.status,200);
+    assert.match(response.headers.get('content-type'),/^text\/event-stream/);
+    return frames(response);
+  };
+  const until=async (stream,source,name)=>{
+    for (;;) {
+      const {value,done}=await stream.next();
+      assert(!done,`SSE ended before ${source}:${name}`);
+      if(value.meta.source===source && value.meta.name===name) return value;
+    }
+  };
+  const eof=async stream=>{
+    try {
+      for await (const frame of stream) assert.notEqual(frame.meta.name,'hub:replay-done');
+    } catch (error) {
+      if(error.name!=='TimeoutError') throw error;
+      assert.fail('SSE did not reach EOF after DELETE');
+    }
+  };
+  const remove=async session=>{
+    const deleted=await request(`/${session.id}`,{method:'DELETE'});
+    assert.equal(deleted.status,200,await deleted.text());
+  };
+  const single=scenario==='lazy-one' ? await subscribe(`${doomed.id}:all`) : null;
+  if(single) {
+    await until(single,doomed.id,'hub:replay-starting');
+    await readyEntered;
+  }
+  const multi=await subscribe(`${doomed.id}:all,${survivor.id}:all`);
+  const pending=new Map([
+    [doomed.id,scenario==='attached'?'hub:replay-done':'hub:replay-starting'],
+    [survivor.id,scenario==='lazy-both'?'hub:replay-starting':'hub:replay-done'],
+  ]);
+  while(pending.size) {
+    const {value,done}=await multi.next();
+    assert(!done,'SSE ended before both tabs reached the expected startup state');
+    if(pending.get(value.meta.source)===value.meta.name) pending.delete(value.meta.source);
+  }
+
+  // Leave lazy bridges gated: DELETE must cancel restore without attaching.
+  await remove(doomed);
+  if(single) await eof(single);
+  if(scenario!=='lazy-both') {
+    const title='Still subscribed';
+    const updated=await request(`/${survivor.id}/title`,{method:'POST',body:JSON.stringify({title})});
+    assert.equal(updated.status,200,await updated.text());
+    assert.equal((await until(multi,survivor.id,'session:title')).payload.title,title);
+  }
+  await remove(survivor);
+  await eof(multi);
+});
+
 test('real HTTP replay retains each historical frame and admits concurrent live events once', async t => {
   const f=await fixture(t),client=await f.connect('stream');await f.attached('stream');
   f.h.routeEvent(f.s,{name:'agent:tool-completed',payload:{toolCallId:'live-call',success:true,marker:'LIVE'}});

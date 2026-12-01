@@ -43,7 +43,7 @@ const builtinProviders = [
 export interface BuiltinPluginEntry {
   id: string; name: string; source: string; enabled: boolean; builtin: true;
   required?: boolean; providerId?: string; configNamespace?: string; description: string;
-  optional?: boolean; restartRequired?: boolean;
+  optional?: boolean; restartRequired?: boolean; compatibilityError?: string;
   extensionName?: string;
 }
 export function builtinPluginCatalog(file: string): BuiltinPluginEntry[] {

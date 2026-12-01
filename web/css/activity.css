@@ -1,38 +1,56 @@
 /* Default conversation view: one calm disclosure per consecutive work phase.
    Replies, task plans, approvals and explicit shell commands stay outside.
    Process disclosures are text rows, never another card around their children. */
-.execution-activity { margin: 12px 0 10px; color: var(--text-mid); }
+.execution-activity { margin: 10px 0 12px; min-width: 0; color: var(--text-mid); }
 .execution-activity-head {
-  display: flex; align-items: center; flex-wrap: wrap; gap: 7px 10px;
+  display: flex; align-items: center; flex-wrap: wrap; gap: 3px 9px;
   width: fit-content; max-width: 100%; min-height: 36px;
-  padding: 6px 0; margin-left: 0;
-  border: 0; border-radius: 0;
+  padding: 5px 7px 5px 0;
+  border: 0; border-radius: 6px;
   background: transparent; color: var(--text-mid); cursor: pointer;
-  font: 400 var(--fs-sm)/1.6 var(--font-sans); text-align: left;
-  transition: color var(--dur-fast);
+  font: 400 var(--fs-sm)/1.5 var(--font-sans); text-align: left;
 }
-.execution-activity-head:hover :is(.execution-activity-label, .execution-activity-hint, .execution-activity-arrow) { color: var(--text); }
-.execution-activity-head:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.execution-activity-dot { flex: 0 0 7px; height: 7px; border-radius: 50%; background: currentColor; opacity: .45; }
+.execution-activity-head:hover :is(.execution-activity-label, .execution-activity-arrow) { color: var(--text); }
+.execution-activity :is(.execution-activity-head, .execution-activity-more):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.execution-activity-dot { flex: 0 0 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: .45; }
 .execution-activity[data-state="running"] .execution-activity-dot {
   color: var(--accent); animation: activity-breathe 1.8s ease-in-out infinite;
 }
 .execution-activity[data-state="waiting"] .execution-activity-dot { background: var(--warning); opacity: 1; }
-.execution-activity-label { color: var(--text-dim); }
-.execution-activity-hint { color: var(--text-faint); font-size: var(--fs-xs); }
-.execution-activity-arrow { color: var(--text-faint); font-size: 16px; line-height: 1; }
+.execution-activity-label { color: var(--text-dim); font-weight: 500; }
+.execution-activity-arrow {
+  flex: 0 0 6px; height: 6px; margin: 0 4px 0 1px;
+  border-right: 1px solid; border-bottom: 1px solid;
+  color: var(--text-faint); transform: rotate(-45deg);
+}
+.execution-activity-head[aria-expanded="true"] .execution-activity-arrow { transform: translateY(-1px) rotate(45deg); }
 .execution-activity-changes { color: var(--text-dim); }
 .execution-activity-changes:not([hidden]) {
   font-size: var(--fs-xs);
 }
 .execution-activity[data-attention="true"] :is(.execution-activity-dot, .execution-activity-label) { color: var(--warning); opacity: 1; }
-.execution-activity-body { margin-top: 7px; padding: 4px 0 4px 15px; border-left: 1px solid var(--border-mid); }
-.execution-activity-body[hidden] { display: none !important; }
+.execution-activity-body { margin-top: 3px; padding: 0 0 1px 14px; border-left: 1px solid var(--border-mid); }
+.execution-activity-body[hidden], .execution-activity-more[hidden], .activity-call[hidden] { display: none !important; }
+.execution-activity-content { min-width: 0; }
+.execution-activity-more {
+  border: 0; background: transparent; color: var(--text-mid); cursor: pointer;
+  font: 500 var(--fs-xs)/1.45 var(--font-sans); text-align: left;
+  min-height: 30px; padding: 3px 6px; margin: 2px 0 1px -6px; border-radius: 5px;
+}
+.execution-activity-more:hover { color: var(--text); background: var(--surface-field); }
 /* One guide line for the whole disclosure; indentation carries inner levels. */
 [data-theme] .live-wrap .execution-activity-body :is(.thinking-block, .tool-group, .reasoning-phase) {
   border: 0; padding-left: 0;
 }
-.live-wrap .execution-activity-body > :is(.thinking-block, .tool-group, .subagent-block, .reasoning-phase) { margin: 8px 0; }
+.live-wrap .execution-activity-content > :is(.thinking-block, .tool-group, .subagent-block, .reasoning-phase) { margin: 4px 0; }
+.live-wrap .execution-activity-content > .activity-inline-tools { margin: 0; }
+.live-wrap .execution-activity-content .activity-inline-tools > .tool-group-body { padding: 0; }
+.activity-call:not([hidden]) ~ .activity-call:not([hidden]) { border-top: 1px solid var(--border); }
+.live-wrap .activity-call .diff-block { min-width: 0; max-width: 100%; }
+.live-wrap .activity-call .diff-head { flex-wrap: wrap; }
+.live-wrap .activity-call .diff-path { min-width: 0; overflow-wrap: anywhere; }
+.live-wrap .activity-call .diff-stat { flex: none; margin-left: 0; white-space: nowrap; }
+.live-wrap .activity-call .diff-actions:focus-within { opacity: 1; }
 .live-wrap .execution-activity-body .reasoning-phase-body { padding-left: 12px; }
 .thinking-status-label { margin-left: 5px; font: 400 var(--fs-sm)/1.6 var(--font-sans); color: var(--text-mid); }
 @keyframes activity-breathe {
@@ -45,13 +63,13 @@
 @media (max-width: 700px) {
   .execution-activity-head { gap: 5px 8px; }
   .execution-activity-body { padding-left: 10px; }
+  .execution-activity-more { min-height: 36px; }
 }
 
 /* Execution detail typography: compact rows, readable names, one visual rail. */
 .execution-activity-count { color: var(--text-faint); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
 .execution-activity-count[hidden] { display: none; }
-.live-wrap .execution-activity-body { max-width: 760px; margin-top: 4px; padding-top: 0; padding-bottom: 0; }
-.live-wrap .execution-activity-body > :is(.thinking-block, .tool-group, .reasoning-phase) { margin: 4px 0; }
+.live-wrap .execution-activity-body { max-width: 760px; }
 .live-wrap .execution-activity-body :is(.thinking-block-head, .tool-group-head) { font-weight: 400; padding: 4px 0; gap: 6px 10px; }
 .live-wrap .execution-activity-body .thinking-label { font-size: var(--fs-xs); color: var(--text-faint); flex: none; }
 .live-wrap .execution-activity-body .thinking-preview { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

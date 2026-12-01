@@ -3,19 +3,22 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { Continuation } from '../examples/extensions/project-management/continuation.mjs';
 import { ExtensionMessages } from '../dist/services/extension-messages.js';
 function fixture(t) {
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'continuation-'));let now=100000,busy=false;const sent=[];let control=new AbortController();
  const host={sessions:[{instanceId:'owner',kind:'agent',title:'Coordinator',isProcessing:false},{instanceId:'member',kind:'agent',title:'Member'}],projects:[{id:'p',name:'Project',sessionIds:['owner','member']}]};
  const tasks=[{id:'task',sourceId:'owner',recipientId:'member',state:'running',revision:1}];
- const messageFile=path.join(dir,'messages.json');const port={target:id=>id==='owner'?{title:'Coordinator',binding:'one',projectId:host.projects[0]?.id}:undefined,busy:()=>busy,dispatch:async(d,before,settled)=>{before();sent.push({d,settled});}};
+ const messageFile=path.join(dir,'messages.json');const port={target:id=>id==='owner'?{title:'Coordinator',binding:'one',projectId:host.projects[0]?.id}:undefined,
+ reviewTarget:(id,p)=>p==='p'&&host.sessions.find(s=>s.instanceId===id&&s.projectTaskAuthorized&&s.projectTaskProfile==='inline-review')?.reviewTarget,
+ busy:()=>busy,dispatch:async(d,before,settled)=>{before();sent.push({d,settled});}};
  let messages=new ExtensionMessages(messageFile,port,()=>now),api=messages.bind('plugin',control.signal),hints=[];
  const services={dataDirectory:dir,messages:api,host:{snapshot:()=>structuredClone(host)},collaboration:{snapshot:()=>structuredClone(tasks),subscribe:()=>()=>{}},activities:{replace:v=>hints=v}};
  let app=new Continuation(services,{now:()=>now,delay:100});
  const plan={spec:{goal:'Test exact scope'},goal:'Test exact scope',steps:[{id:'build',member:'member',output:'file',criteria:'test',dependsOn:[],attempts:[{id:'attempt',taskId:'task'}]},{id:'check',member:'member',dependsOn:['build'],attempts:[]}]};
  const save=()=>app.db.prepare('INSERT INTO work VALUES(?,?,?,?) ON CONFLICT(project,owner,name) DO UPDATE SET data=excluded.data').run('p','owner','work',JSON.stringify(plan));save();
- const authorize=()=>{const row=app.view().rows[0],a=row.actions[0];const p=app.prepare(a.id,a.values);const id=messages.approve('plugin',messages.prepare('plugin',p.authorization));p.execute(id);return id;};
+ const authorize=(name='work')=>{const row=app.view().rows.find(row=>row.title===name),a=row.actions[0];const p=app.prepare(a.id,a.values);const id=messages.approve('plugin',messages.prepare('plugin',p.authorization));p.execute(id);return id;};
  const advance=(ms=31000)=>{now+=ms;app.tick();};
  t.after(()=>{app.stop();messages.close();control.abort();fs.rmSync(dir,{recursive:true,force:true});});
  const hostRestart=(checkpoint,{faulted=false}={})=>{
@@ -26,12 +29,224 @@ function fixture(t) {
   control=new AbortController();messages=new ExtensionMessages(messageFile,port,()=>now);api=messages.bind('plugin',control.signal);services.messages=api;
   app=new Continuation(services,{now:()=>now,delay:100});if(checkpoint)app.save(checkpoint.record);app.tick();
  };
- return {get app(){return app},host,tasks,plan,save,authorize,advance,get messages(){return messages},get api(){return api},services,messageFile,sent,hostRestart,get hints(){return hints},busy:v=>{busy=v;host.sessions[0].isProcessing=v},restart:()=>{app.stop();app=new Continuation(services,{now:()=>now,delay:100});app.tick();}};
+ return {get app(){return app},host,tasks,plan,save,authorize,advance,get messages(){return messages},get api(){return api},get signal(){return control.signal},services,messageFile,sent,hostRestart,get hints(){return hints},busy:v=>{busy=v;host.sessions[0].isProcessing=v},restart:()=>{app.stop();app=new Continuation(services,{now:()=>now,delay:100});app.tick();}};
 }
+test('idle continuation skips untracked plans and a panel refresh reuses one host snapshot',t=>{
+ const f=fixture(t),read=f.services.host.snapshot, collaboration=f.services.collaboration.snapshot;
+ let snapshots=0,tasks=0;
+ f.services.host.snapshot=()=>{snapshots++;return read();};
+ f.services.collaboration.snapshot=id=>{tasks++;return collaboration(id);};
+ f.plan.steps[0].attempts=[];f.save();
+ f.advance();assert.equal(snapshots,0);
+ assert.equal(f.app.view(0,{projectId:'p'}).rows[0].status,'待派发');
+ assert.equal(snapshots,1);assert.equal(tasks,0);
+ f.authorize();snapshots=0;
+ assert.equal(f.app.view(0,{projectId:'p'}).rows.length,1);
+ assert.equal(snapshots,1);assert.equal(tasks,0);
+});
+
 test('existing workflows stay off; only user-confirmed grant enables continuation',t=>{
  const f=fixture(t);f.tasks[0].state='completed';f.advance();assert.equal(f.app.records().length,0);assert.equal(f.app.view().rows[0].status,'自动接续未开启');
  f.authorize();f.advance();assert.equal(f.app.records()[0].state,'queued');assert.equal(f.sent.length,0);
 });
+test('authorized inline review can continue; revoked review does not enable continuation', t => {
+ const f=fixture(t), member=f.host.sessions.find(s=>s.instanceId==='member');
+ Object.assign(member,{kind:'antigravity',projectWorker:true,projectTaskProfile:'inline-review',readOnlyContext:true,projectTaskAuthorized:true});
+ f.plan.steps.forEach(s=>s.mode='inline-review');
+ f.save();
+ assert.equal(f.app.works()[0].membersValid,true);
+ const grant=f.authorize();
+ member.projectTaskAuthorized=false;
+ f.advance();
+ assert.equal(f.app.works()[0].membersValid,false);
+ assert.equal(f.api.authorization(grant).revoked,true);
+});
+function reviewFixture(t) {
+ const f=fixture(t),member=f.host.sessions[1],step=f.plan.steps[1];
+ Object.assign(member,{kind:'reviewer',projectWorker:true,projectTaskProfile:'inline-review',projectTaskAuthorized:true,
+  reviewTarget:{title:'Text reviewer',binding:'review-grant-1'}});
+ // Preserve a separate, ordinary upstream member.
+ f.host.sessions.push({instanceId:'builder',kind:'agent'});f.host.projects[0].sessionIds.push('builder');
+ f.plan.steps[0].member='builder'; f.tasks[0].recipientId='builder';
+ Object.assign(step,{mode:'inline-review',autoReviewMaterial:'Assess this exact sample: 零。'});
+ f.plan.spec.steps=[{...step}];f.save();
+ const deliveries=[];
+ const validate=({owner,projectId,grantId,recipientId,requestKey,message})=>f.messages.assertInlineReview('plugin',grantId,owner,projectId,
+  {recipientId,requestKey,message},f.signal);
+ const send=request=>{
+  validate(request);request.before();deliveries.push(request);
+  f.tasks.push({id:'review-task',sourceId:'owner',recipientId:'member',state:'running'});
+  return {taskId:'review-task',recipientId:request.recipientId,requestKey:request.requestKey,
+   messageDigest:createHash('sha256').update(request.message).digest('hex')};
+ };
+ f.services.collaboration.dispatchInlineReview=async request=>send(request);
+ const accept=()=>{f.tasks[0].state='completed';f.plan.steps[0].attempts[0].review={decision:'accepted'};f.save();};
+ const flush=()=>new Promise(resolve=>setImmediate(resolve));
+ return {f,step,member,deliveries,validate,send,accept,flush};
+}
+
+test('approved inline step waits for accepted dependency, dispatches once without coordinator, and still requires review',async t=>{
+ const {f,step,deliveries,accept,flush}=reviewFixture(t);
+ f.advance();await flush();assert.equal(deliveries.length,0);
+ const button=f.app.view().rows[0].actions[0],plan=f.app.prepare(button.id,button.values);
+ const preview=f.messages.prepare('plugin',plan.authorization);
+ assert(preview.fields.some(field=>field.value===step.autoReviewMaterial&&field.label.includes('Text reviewer')));
+ const grant=f.messages.approve('plugin',preview);plan.execute(grant);
+ f.tasks[0].state='completed';f.advance();await flush();assert.equal(deliveries.length,0);
+ accept();f.busy(true);f.advance();await flush();
+ assert.equal(deliveries.length,1);assert.equal(deliveries[0].message,step.autoReviewMaterial);
+ assert.equal(f.sent.length,0);assert.equal(f.app.works()[0].plan.steps[1].attempts[0].taskId,'review-task');
+ f.restart();f.advance();await flush();assert.equal(deliveries.length,1);
+ f.busy(false);f.tasks.at(-1).state='completed';f.advance();f.advance();await f.messages.pump();
+ assert.equal(f.sent.length,1);assert.match(f.sent[0].d.message,/1 项待验收/);
+});
+
+for(const change of ['stop','rotate grant','unknown receipt'])test(`automatic review is not replayed on ${change}`,async t=>{
+ const {f,member,deliveries,validate,send,accept,flush}=reviewFixture(t);
+ f.authorize();accept();
+ let request;const gate=Promise.withResolvers();
+ f.services.collaboration.dispatchInlineReview=async value=>{
+  validate(value);request=value;await gate.promise;
+  if(change==='unknown receipt'){send(value);throw Error('lost receipt');}
+  return send(value);
+ };
+ f.advance();await flush();assert(request);
+ if(change==='stop')f.messages.stopTarget('owner');
+ if(change==='rotate grant')member.reviewTarget.binding='review-grant-2';
+ gate.resolve();await flush();
+ assert.equal(deliveries.length,change==='unknown receipt'?1:0);
+ assert.equal(f.app.records()[0].enabled,false);
+ assert.equal(f.app.works()[0].plan.steps[1].attempts[0].taskId,undefined);
+ f.restart();f.advance();await flush();assert.equal(deliveries.length,change==='unknown receipt'?1:0);
+});
+
+test('host rejects changed inline text, recipient, key, or reviewer binding after preview',t=>{
+ const {f,member,validate}=reviewFixture(t);
+ const a=f.app.view().rows[0].actions[0],p=f.app.prepare(a.id,a.values),preview=f.messages.prepare('plugin',p.authorization);
+ const grantId=f.messages.approve('plugin',preview),input={owner:'owner',projectId:'p',grantId,...p.authorization.inlineReviews[0]};
+ assert.doesNotThrow(()=>validate(input));
+ for(const changed of [{message:'different'},{requestKey:'f'.repeat(64)},{recipientId:'builder'}])assert.throws(()=>validate({...input,...changed}),/approval/);
+ member.reviewTarget.binding='changed';assert.throws(()=>f.messages.approve('plugin',preview),/changed/);
+ assert.throws(()=>validate(input),/approval/);
+});
+
+test('automation does not wake the coordinator to start or review local steps',async t=>{
+ const f=fixture(t);
+ const step=f.plan.steps[0];delete step.member;step.executor={kind:'python',script:'local.py',roles:[]};step.attempts=[];f.save();
+ f.authorize();f.advance();f.advance();await f.messages.pump();
+ assert.equal(f.sent.length,0);
+ assert.equal(f.app.works()[0].membersValid,true);
+ const row=()=>f.app.view(0,{projectId:'p'}).rows[0], rowId=row().rowId;
+ assert.equal(row().status,'本地步骤待手动执行 · build');
+ const check=async (attempt,status,hint)=>{
+  step.attempts=[attempt];f.save();f.advance();f.advance();await f.messages.pump();
+  assert.equal(f.sent.length,0);assert.equal(f.app.records()[0].pending,null);
+  assert.equal(row().rowId,rowId);assert.equal(row().conversationId,'owner');
+  assert.equal(row().status,`${status} · build`);assert.match(row().detail,hint);
+ };
+ await check({id:'local'},'本地执行未确认',/核查原尝试.*不要重跑/);
+ f.restart();assert.equal(row().status,'本地执行未确认 · build');
+ for(const [state,status,hint] of [
+  ['not_started','本地步骤未开始',/明确请求重试.*仍需原有审批/],
+  ['denied','本地执行审批未通过',/核查原审批/],
+  ['unavailable','本地执行不可用',/检查宿主能力/],
+  ['failed','本地执行失败',/检查失败回执/],
+  ['cancelled','本地执行已取消',/可能的部分结果/],
+  ['completed','本地步骤待验收',/按尝试编号验收/],
+ ])await check({id:'local',localReceipt:{state}},status,hint);
+ await check({id:'local',localReceipt:{state:'completed',result:'fixture'},review:{decision:'revise'}},'本地步骤需返工',/查看验收意见/);
+ step.attempts.push({id:'successful-attempt',localReceipt:{state:'completed',result:'fixture'},review:{decision:'accepted'}});f.save();
+ f.advance();f.advance();await f.messages.pump();assert.equal(f.sent.length,1);
+});
+
+test('project progress respects local dependencies and keeps regular dispatch status in a mixed plan',t=>{
+ const f=fixture(t),local=f.plan.steps[1];
+ delete local.member;local.executor={kind:'python'};f.save();
+ const row=()=>f.app.view(0,{projectId:'p'}).rows[0];
+ assert.equal(row().status,'等待成员交付');assert.doesNotMatch(row().detail,/本地步骤待手动执行/);
+ f.plan.steps[0].attempts[0].review={decision:'accepted'};
+ f.plan.steps.push({id:'member-check',member:'member',dependsOn:['build'],attempts:[]});f.save();
+ assert.equal(row().status,'待派发');assert.match(row().detail,/本地步骤待手动执行 · check/);
+});
+
+test('changing the registered write root removes continuation controls and cancels a queued notice', async t=>{
+ const f=fixture(t), group=f.host.projects[0], member=f.host.sessions[1];
+ const root=path.resolve(f.services.dataDirectory,'project');
+ group.cwd=member.cwd=root;f.plan.spec.writeRoot=root;
+ f.plan.steps[0].writePaths=['src/file.js'];f.plan.steps[0].attempts=[];f.save();
+ const grant=f.authorize();f.advance();f.advance();
+ const key=f.app.records()[0].pending.key;
+ group.cwd=member.cwd=path.join(root,'other');f.advance();
+ assert.equal(f.api.lookup(key).state,'cancelled');
+ assert.equal(f.api.authorization(grant).revoked,true);
+ const row=f.app.view().rows[0];
+ assert.deepEqual(row.actions,[]);assert.match(row.detail,/根目录/);
+ await f.messages.pump();assert.equal(f.sent.length,0);
+});
+
+test('a declared read-only duty cancels queued continuation of write work', async t=>{
+ const f=fixture(t), group=f.host.projects[0], member=f.host.sessions[1];
+ const root=path.resolve(f.services.dataDirectory,'project');
+ group.cwd=member.cwd=root;f.plan.spec.writeRoot=root;
+ f.plan.steps[0].requiresWrite=true;f.plan.steps[0].attempts=[];f.save();
+ f.authorize();f.advance();f.advance();
+ const key=f.app.records()[0].pending.key;
+ member.projectAccess='read-only';f.advance();
+ assert.equal(f.api.lookup(key).state,'cancelled');
+ await f.messages.pump();assert.equal(f.sent.length,0);
+});
+
+test('an old running workflow stays at the top and all SQLite workflows are pageable',async t=>{
+ const f=fixture(t),grant=f.authorize();f.tasks[0].state='completed';f.advance();f.advance();await f.messages.pump();
+ const insert=f.app.db.prepare('INSERT INTO work VALUES(?,?,?,?)');
+ for(let i=1;i<=201;i++)insert.run('p','owner',`new-${i}`,JSON.stringify(f.plan));
+ const navigate=a=>f.app.prepare(a.id,a.values).execute();
+ const first=f.app.view();
+ assert.equal(first.refresh,true);assert.equal(first.rows[0].title,'work');assert.equal(first.rows[0].status,'正在协调处理');
+ assert.equal(first.rows[0].actions[0].id,'pause');
+ const second=navigate(first.actions[0]),third=navigate(second.actions[1]);
+ assert.deepEqual([first,second,third].map(v=>v.rows.length),[100,100,2]);
+ assert.equal(new Set([first,second,third].flatMap(v=>v.rows.map(r=>r.title))).size,202);
+ assert.equal(second.refresh,false);assert.equal(third.refresh,false);
+ assert.deepEqual(navigate(third.actions[0]),second);
+ assert.deepEqual(navigate(second.actions[0]),first);
+ // Confirmation cancellation reuses the cached view; preparing an action must
+ // not change the page or rely on a subsequent default (first-page) read.
+ const a=third.rows[0].actions[0],preview=f.app.prepare(a.id,a.values);
+ assert(preview.authorization);assert.equal(third.refresh,false);
+ assert.deepEqual(f.app.view(),first);assert.deepEqual(navigate(second.actions[1]),third);
+ const id=f.messages.approve('plugin',f.messages.prepare('plugin',preview.authorization));
+ const after=preview.execute(id);
+ assert.equal(after.refresh,false);assert.match(after.note,/3\/3/);
+ assert.equal(f.app.view().rows[0].title,'new-2');
+ f.app.prepare('pause',first.rows[0].actions[0].values).execute();
+ assert.equal(f.api.authorization(grant).revoked,true);
+ assert.equal(f.api.lookup(f.app.records().find(r=>r.grantId===grant).pending.key).state,'running');
+});
+
+test('completed workflows have no enable or resume action, including after a stale preview',t=>{
+ const f=fixture(t),a=f.app.view().rows[0].actions[0],preview=f.app.prepare(a.id,a.values);
+ f.plan.steps.forEach(s=>s.attempts=[{id:'a',review:{decision:'accepted'}}]);f.save();
+ assert.deepEqual(f.app.view().rows[0].actions,[]);
+ assert.throws(()=>f.app.prepare(a.id,a.values),/已全部验收/);
+ assert.throws(()=>preview.execute('unused'),/已全部验收/);
+ assert.equal(f.app.records().length,0);
+});
+
+test('a pending pause can still revoke an enabled workflow after member authorization changes',async t=>{
+ const f=fixture(t),member=f.host.sessions[1];
+ Object.assign(member,{kind:'antigravity',projectWorker:true,projectTaskProfile:'inline-review',readOnlyContext:true,projectTaskAuthorized:true});
+ f.plan.steps.forEach(s=>s.mode='inline-review');f.save();
+ const grant=f.authorize();f.tasks[0].state='completed';f.advance();f.advance();
+ const key=f.app.records()[0].pending.key,a=f.app.view().rows[0].actions[0];
+ member.projectTaskAuthorized=false;
+ const paused=f.app.prepare(a.id,a.values).execute();
+ assert.deepEqual(paused.rows[0].actions,[]);
+ assert.equal(f.app.records()[0].state,'paused');assert.equal(f.api.authorization(grant).revoked,true);
+ assert.equal(f.api.lookup(key).state,'cancelled');await f.messages.pump();assert.equal(f.sent.length,0);
+ assert.throws(()=>f.app.prepare(a.id,a.values),/已变化/);
+});
+
 test('terminal completion wakes idle coordinator once and preserves pending receipt across plugin restart',async t=>{
  const f=fixture(t);f.authorize();f.advance();assert.equal(f.app.records()[0].state,'waiting');
  f.tasks[0].state='completed';f.tasks[0].revision=3;f.advance();f.advance();const key=f.app.records()[0].pending.key;
@@ -41,6 +256,7 @@ test('terminal completion wakes idle coordinator once and preserves pending rece
 test('active coordinator consumes deliveries without an extra wakeup when it reviews them',async t=>{
  const f=fixture(t);f.authorize();f.busy(true);f.tasks[0].state='completed';f.advance();f.advance();assert.equal(f.app.records()[0].pending,null);
  f.plan.steps.forEach(s=>s.attempts=[{id:'a',review:{decision:'accepted'}}]);f.save();f.busy(false);f.advance();await f.messages.pump();assert.equal(f.sent.length,0);assert.equal(f.app.records()[0].state,'completed');
+ assert.deepEqual(f.app.view().rows[0].actions,[]);
 });
 test('coalesces multiple completions into one compact message',async t=>{
  const f=fixture(t);f.plan.steps[1].dependsOn=[];f.plan.steps[1].attempts=[{id:'b',taskId:'other'}];f.save();f.tasks.push({id:'other',sourceId:'owner',recipientId:'member',state:'running',revision:1});f.authorize();
@@ -93,7 +309,7 @@ test('a failed host storage commit cannot restart stale continuation grants',asy
  const key=f.app.records()[0].pending.key;
  assert.equal(f.api.lookup(key).state,'queued');
  f.app.db.prepare('INSERT INTO work VALUES(?,?,?,?)').run('p','owner','other',JSON.stringify(f.plan));
- const newGrant=f.authorize();
+ const newGrant=f.authorize('other');
  const originalRename=fs.renameSync;
  fs.renameSync=(source,target)=>{
   if(target===f.messageFile)throw Object.assign(Error('injected host receipt I/O failure'),{code:'EIO'});

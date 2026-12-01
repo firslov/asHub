@@ -38,7 +38,7 @@ await check('R05 shell failure preserves newly typed text',async()=>{
 });
 await check('R06 replay cannot clear an in-flight upload guard',async()=>{
  const u=ui(),c=u.composer(),sv=u.active.peek(),uploads=[];u.e.context.fetch=(url,opts)=>url==='/api/upload'?new Promise(r=>uploads.push(r)):Promise.resolve({ok:true});c.setImages([{data:'img',mimeType:'image/png'}]);const p=c.doSubmit('one');await tick();assert(sv.state.isSubmitting,'not uploading');
- Object.assign(u.e.context,{STATE_DEFAULTS:{isSubmitting:false,replaying:false},hideUsage(){},discardPendingThinking(){},resetActivity(){}});sv.streamEl=new El();method('web/js/session-view.js','resetForBranchSwitch',u.e.context).call(sv);
+ Object.assign(u.e.context,{STATE_DEFAULTS:{isSubmitting:false,replaying:false},hideUsage(){},discardPendingThinking(){},resetActivity(){},createLiveOutputState:u.e.load('web/js/stream/live-output.js').createLiveOutputState});sv.streamEl=new El();method('web/js/session-view.js','resetForBranchSwitch',u.e.context).call(sv);
  const p2=c.doSubmit('two');await tick();assert(uploads.length===1,'duplicate upload accepted');for(const resolve of uploads)resolve({ok:true,json:async()=>({id:'img'})});await Promise.all([p,p2]);return {uploadsOfSameDraft:uploads.length};
 });
 await check('R07 replay and live Markdown share one reply',async()=>{
@@ -53,7 +53,9 @@ await check('R07 replay and live Markdown share one reply',async()=>{
 });
 await check('R08 cancelled approval cannot mutate a file',async()=>{
  const e=env(),{AshBridge}=e.load('src/bridges/ash.ts'),b=Object.create(AshBridge.prototype);EventEmitter.call(b);const controller=new AbortController();let approve;
- const core={bus:{emit:()=>controller.abort(),emitPipeAsync:()=>new Promise(r=>approve=r)}};Object.assign(b,{core,autoApprove:false,backendRegistered:true,pendingPermissions:new Map(),subagentControllers:new Set()});Object.assign(e.context,{core});
+ const core={bus:{emit:()=>controller.abort(),emitPipeAsync:()=>new Promise(r=>approve=r)}};Object.assign(b,{core,autoApprove:false,backendRegistered:true,pendingPermissions:new Map(),subagentControllers:new Set()});
+ // The extracted handler normally closes over these stores. This is a top-level tool call, so both are empty.
+ const {AsyncLocalStorage}=require('node:async_hooks');Object.assign(e.context,{core,workflowStage:new AsyncLocalStorage(),childToolCapability:new AsyncLocalStorage()});
  const sf=ast('src/bridges/ash.ts'),node=find(sf,n=>ts.isCallExpression(n)&&n.expression.getText(sf)==='core.handlers.advise'&&n.arguments[0]?.text==='tool:execute');const gate=vm.runInContext(ts.transpileModule('('+node.arguments[1].getText(sf)+')',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,e.context).bind(b);
  const {createWriteFileTool}=await import(root+'/node_modules/agent-sh/dist/agent/tools/write-file.js');const tool=createWriteFileTool(()=>e.dir),file='cancelled-write.txt';const ctx={name:'write_file',args:{path:file,content:'WROTE AFTER CANCEL'},tool,signal:controller.signal};const pending=gate(c=>tool.execute(c.args),ctx);b.cancel();assert(controller.signal.aborted,'cancel not invoked');approve({decision:{outcome:'approved'}});await pending;assert(!fs.existsSync(path.join(e.dir,file)),'cancelled tool still wrote file');return {aborted:true,fileWritten:false};
 });

@@ -29,7 +29,8 @@ export interface ConversationAccess {
   task(id: string, offset?: number, waitMs?: number, signal?: AbortSignal): Promise<unknown>;
   list(): unknown;
   read(id: string, limit: number, signal?: AbortSignal): Promise<unknown>;
-  send(id: string, message: string, signal?: AbortSignal, requestKey?: string): Promise<unknown>;
+  send(id: string, message: string, signal?: AbortSignal, requestKey?: string,
+    guard?: { admit(): void; externalSend(): void }): Promise<unknown>;
   dispatchReceipt?(input: { taskId?: string; requestKey?: string }, signal?: AbortSignal): unknown;
 }
 
@@ -56,6 +57,12 @@ export interface BridgeOpts {
   };
   imageResources?: import("../image-resources.js").ImageResourceAccess;
   hostAccess?: import("../host-operations.js").HostAccess;
+  /** Live, session-bound lookup; the bridge cannot supply a different project ID. */
+  customSubagents?: () => { projectId: string; profiles: readonly import("../custom-subagents.js").CustomSubagentProfile[] } | undefined;
+  saveGeneratedSubagent?: (draft: unknown, approve: import("../host-operations.js").Approve, signal: AbortSignal, writePaths?: unknown) =>
+    Promise<import("../custom-subagents.js").CustomSubagentProfile | undefined>;
+  /** Live user-approved file authorization; never populated by a task or profile prompt. */
+  customSubagentWriteAllowed?: (projectId: string, roleId: string, target: string) => boolean;
   instructions?: string;
   cwd?: string;
   /** What kind of session to spawn. Defaults to "agent". */

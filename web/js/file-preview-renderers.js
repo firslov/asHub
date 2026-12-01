@@ -2,28 +2,39 @@
 (() => {
   const registry = globalThis.AsHubFilePreview;
   const ext = name => name.split('.').pop().toLowerCase();
-  registry.register('image', {
-    accept: name => /\.(png|jpe?g|gif|webp|bmp|avif)$/i.test(name), limit:16*1024*1024,
-    async render(c) {
-      const types = {png:'png',jpg:'jpeg',jpeg:'jpeg',gif:'gif',webp:'webp',bmp:'bmp',avif:'avif'};
-      const url = URL.createObjectURL(new Blob([c.blob], {type:'image/'+types[ext(c.name)]})); c.cleanup(() => URL.revokeObjectURL(url));
-      const img = c.element('img', 'artifact-preview-image'); img.alt = c.name; img.src = url;
-      await img.decode(); if (!c.current()) return;
-      c.body.append(img);
-      // Zoom from the displayed size: a large image starts fitted to the
-      // viewport, not at its natural pixel width.
-      const zoom = factor => {
-        const width = img.getBoundingClientRect().width;
-        img.style.maxWidth = 'none';
-        img.style.width = `${Math.max(1, Math.min(img.naturalWidth * 4, width * factor))}px`;
-      };
-      c.button(c.toolbar, c.w.zoomOut, () => zoom(1/1.25));
-      c.button(c.toolbar, c.w.fit, () => { img.style.maxWidth = '100%'; img.style.width = ''; });
-      c.button(c.toolbar, c.w.zoomIn, () => zoom(1.25));
-    }
-  });
+  async function renderImage(c) {
+    const suffix = ext(c.name), vector = suffix === 'svg';
+    const types = {png:'png',jpg:'jpeg',jpeg:'jpeg',gif:'gif',webp:'webp',bmp:'bmp',avif:'avif',svg:'svg+xml'};
+    // Keep SVG in the browser's inert image mode. Never insert its markup,
+    // navigate to the blob, or display it in a frame.
+    const url = URL.createObjectURL(new Blob([c.blob], {type:'image/'+types[suffix]})); c.cleanup(() => URL.revokeObjectURL(url));
+    const img = c.element('img', 'artifact-preview-image'); img.alt = c.name; img.src = url;
+    try { await img.decode(); } catch { throw Error(c.w.invalid); }
+    if (!c.current()) return;
+    let vectorZoomBase;
+    const fit = () => {
+      vectorZoomBase = undefined;
+      img.style.maxWidth = '100%'; img.style.width = vector ? '100%' : '';
+    };
+    if (vector) fit(); // A chart with only a viewBox should fill the preview, not use the browser's default image width.
+    c.body.append(img);
+    const zoom = factor => {
+      const width = img.getBoundingClientRect().width;
+      // Manual zoom keeps its pixel width on resize. Keep its limit stable
+      // too, so narrowing the window cannot turn a zoom-in into a zoom-out.
+      if (vector) vectorZoomBase ??= width;
+      const max = 4 * Math.max(img.naturalWidth, vectorZoomBase ?? 0);
+      img.style.maxWidth = 'none';
+      img.style.width = `${Math.max(1, Math.min(max, width * factor))}px`;
+    };
+    c.button(c.toolbar, c.w.zoomOut, () => zoom(1/1.25));
+    c.button(c.toolbar, c.w.fit, fit);
+    c.button(c.toolbar, c.w.zoomIn, () => zoom(1.25));
+  }
+  registry.register('image', {accept: name => /\.(png|jpe?g|gif|webp|bmp|avif)$/i.test(name), limit:16*1024*1024, render:renderImage});
+  registry.register('svg-image', {accept: name => /\.svg$/i.test(name), limit:2*1024*1024, render:renderImage});
   registry.register('text', {
-    accept: name => /\.(txt|md|markdown|csv|tsv|json|jsonl|yaml|yml|xml|log|js|mjs|cjs|ts|tsx|jsx|css|html?|svg|py|sh|bash|zsh|sql|rs|go|java|c|h|cpp|toml|ini|cfg)$/i.test(name) || /^(license|readme|dockerfile|makefile)$/i.test(name), limit:2*1024*1024,
+    accept: name => /\.(txt|md|markdown|csv|tsv|json|jsonl|yaml|yml|xml|log|js|mjs|cjs|ts|tsx|jsx|css|html?|py|sh|bash|zsh|sql|rs|go|java|c|h|cpp|toml|ini|cfg)$/i.test(name) || /^(license|readme|dockerfile|makefile)$/i.test(name), limit:2*1024*1024,
     async render(c) {
       const bytes = new Uint8Array(await c.blob.arrayBuffer());
       const bom16 = bytes[0] === 255 && bytes[1] === 254 ? 'utf-16le' : bytes[0] === 254 && bytes[1] === 255 ? 'utf-16be' : 'utf-8';

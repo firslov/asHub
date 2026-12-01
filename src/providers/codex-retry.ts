@@ -76,8 +76,9 @@ function delayFor(error: ProxyError, attempt: number, deadline: boolean): number
  * execution is outside this boundary, so completed tools are never replayed.
  * Other providers retain the kernel's existing retry behavior. */
 export function guardCodexRetries(value: unknown, notify: (message: string) => void, {
-  scopedEndpoint = false, sourceClient,
-}: { scopedEndpoint?: boolean; sourceClient?: unknown } = {}): void {
+  scopedEndpoint = false, sourceClient, runAttempt,
+}: { scopedEndpoint?: boolean; sourceClient?: unknown;
+  runAttempt?: (options: Options, codex: boolean, validate: () => void, open: () => Promise<AsyncIterable<unknown>>) => AsyncIterable<unknown> } = {}): void {
   if (!value || typeof value !== "object" || guarded.has(value)) return;
   const client = value as {
     config?: ClientConfiguration;
@@ -99,21 +100,25 @@ export function guardCodexRetries(value: unknown, notify: (message: string) => v
     return (async function* () {
       let deadlineRetries = 0;
       for (let attempt = 0; ; attempt++) {
-        options.signal?.throwIfAborted();
-        if (initialEndpoint && (receiver.config?.baseURL !== initialBaseURL || endpoints.get(initialBaseURL) !== initialEndpoint)) {
-          throw disconnected(new Error("Codex request endpoint was replaced. Send the message again."), false);
-        }
-        if (source && (configChanged(source.config, sourceConfig) || source.model !== sourceModel)) {
-          throw disconnected(new Error("Codex request settings changed. Send the message again."), false);
-        }
-        // Model selection and provider refresh reconfigure the shared client
-        // immediately. Never resend old model parameters to its new endpoint.
-        if (codexRequest && configChanged(receiver.config, requestConfig)) {
-          throw disconnected(new Error("Codex request settings changed while waiting to retry. Send the message again."), false);
-        }
+        const validate = () => {
+          options.signal?.throwIfAborted();
+          if (initialEndpoint && (receiver.config?.baseURL !== initialBaseURL || endpoints.get(initialBaseURL) !== initialEndpoint)) {
+            throw disconnected(new Error("Codex request endpoint was replaced. Send the message again."), false);
+          }
+          if (source && (configChanged(source.config, sourceConfig) || source.model !== sourceModel)) {
+            throw disconnected(new Error("Codex request settings changed. Send the message again."), false);
+          }
+          // Recheck after asynchronous admission, immediately before handing
+          // old model parameters to the selected client.
+          if (configChanged(receiver.config, requestConfig)) {
+            if (codexRequest) throw disconnected(new Error("Codex request settings changed while waiting to retry. Send the message again."), false);
+            throw new Error("Model request settings changed while queued. Send the message again.");
+          }
+        };
+        const open = () => original.call(receiver, options);
         let emitted = false;
         try {
-          const stream = await original.call(receiver, options);
+          const stream = runAttempt ? runAttempt(options, codexRequest, validate, open) : (validate(), await open());
           for await (const chunk of stream) {
             options.signal?.throwIfAborted();
             emitted = true;

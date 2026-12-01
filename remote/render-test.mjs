@@ -45,7 +45,7 @@ const sessionRows = r => {
 };
 const ok = data => ({ ok: true, json: async () => data });
 const failure = (status, error) => ({ ok: false, status, json: async () => ({ error }) });
-function deferred() { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; }
+function deferred() { let resolve, reject; const promise = new Promise((r, j) => { resolve = r; reject = j; }); return { promise, resolve, reject }; }
 const pageUrl = new URL('./public/index.html', import.meta.url);
 const pageScripts = [...fs.readFileSync(pageUrl, 'utf8').matchAll(/<script\b[^>]*src=["']([^"']+)["']/g)]
   .map(([, src]) => ({ src, source: fs.readFileSync(new URL(src, pageUrl), 'utf8') }));
@@ -1237,6 +1237,274 @@ test('desktop commands between live text and its persisted segment cannot duplic
   assert.deepEqual(r.replies(),['Partial answer']);
 });
 
+for (const change of ['none', 'switch', 'switch back']) test(`stop RPC errors respect the originating conversation view (${change})`, async () => {
+  const r = setup(), pending = deferred(), requests = [];
+  r.run("user='demo'; device='desktop'");
+  await r.run("openSession('aaaaaa')");
+  r.fetch((url, options) => {
+    requests.push({ path: url.pathname, method: options.method, body: JSON.parse(options.body) });
+    return pending.promise;
+  });
+  const request = r.$('stop').onclick();
+  if (change !== 'none') await r.run("openSession('bbbbbb')");
+  if (change === 'switch back') await r.run("openSession('aaaaaa')");
+  r.run("notice('Current conversation status')");
+  pending.resolve(failure(503, 'Could not stop'));
+  await request;
+  assert.deepEqual(requests, [{ path: '/mobile/api/devices/desktop/rpc', method: 'POST', body: { op: 'cancel', args: { session: 'aaaaaa' } } }]);
+  assert.equal(r.$('notice').textContent, change === 'none' ? 'Could not stop' : 'Current conversation status');
+});
+
+function stopNoticeFixture() {
+  const r = setup();
+  r.run("user='demo'; device='desktop'; session='aaaaaa'; devices=[{id:device, online:true}]");
+  r.send('hub:replay-done'); r.send('agent:processing-start');
+  return r;
+}
+
+for (const source of ['send', 'stop', 'unrelated']) test(`send receipt clears only its own notice (${source})`, async () => {
+  const r = stopNoticeFixture(), receipt = deferred(), checking = deferred();
+  r.fetch((_url, options) => {
+    switch (JSON.parse(options.body).op) {
+      case 'submit': return failure(503, 'Send response lost');
+      case 'request-status': checking.resolve(); return receipt.promise;
+      case 'cancel': return failure(503, 'Could not stop');
+      default: assert.fail('unexpected RPC');
+    }
+  });
+  r.$('query').value = 'Follow-up';
+  const sending = r.$('composer').onsubmit({preventDefault(){}});
+  await checking.promise;
+  assert.match(r.$('notice').textContent, /Send response lost/);
+  if (source === 'stop') await r.$('stop').onclick();
+  if (source === 'unrelated') r.send('ui:error', {message: 'Storage warning'});
+  receipt.resolve(ok({state:'done'})); await sending;
+  assert.equal(r.$('query').value, '', 'the send still settles');
+  assert.equal(r.$('notice').textContent, {send:'', stop:'Could not stop', unrelated:'Storage warning'}[source]);
+});
+
+test('intermediate send progress and success do not erase an unresolved Stop failure', async () => {
+  const r = stopNoticeFixture();
+  let state = 'pending';
+  r.fetch(async (_url, opts) => JSON.parse(opts.body).op === 'cancel'
+    ? failure(503, 'Could not stop') : ok({state}));
+  r.run("storage.set(key('pending'), 'sent-1'); sending=true");
+  await r.$('stop').onclick();
+  const poll = () => r.run("checkPending('sent-1', generation, key('pending'))");
+  await poll();
+  assert.equal(r.$('notice').textContent, 'Could not stop');
+  assert.equal(r.run('sending'), true);
+  state = 'done'; await poll();
+  assert.equal(r.$('notice').textContent, 'Could not stop');
+  assert.equal(r.run('sending'), false);
+});
+
+for (const stopFirst of [true, false]) for (const receiptState of ['pending', 'transport failure', 'unknown']) {
+  test(`send and Stop failures in the same view (Stop first=${stopFirst}, receipt=${receiptState})`, async () => {
+    const r = stopNoticeFixture(), submit = deferred(), cancel = deferred(), receipt = deferred(), checking = deferred();
+    r.fetch((_url, options) => {
+      switch (JSON.parse(options.body).op) {
+        case 'submit': return submit.promise;
+        case 'cancel': return cancel.promise;
+        case 'request-status': checking.resolve(); return receipt.promise;
+        default: assert.fail('unexpected RPC');
+      }
+    });
+    r.$('query').value = 'Follow-up';
+    const sending = r.$('composer').onsubmit({preventDefault(){}});
+    const stopping = r.$('stop').onclick();
+    if (stopFirst) { cancel.resolve(failure(503, 'Could not stop')); await stopping; }
+    submit.reject(Error('Submit transport failed')); await checking.promise;
+    assert.equal(r.$('notice').textContent, stopFirst ? 'Could not stop' : 'Submit transport failed；正在确认发送状态');
+    if (!stopFirst) { cancel.resolve(failure(503, 'Could not stop')); await stopping; }
+    if (receiptState === 'transport failure') receipt.reject(Error('Poll transport failed'));
+    else receipt.resolve(ok({state:receiptState, error:'Send rejected'}));
+    await sending;
+    assert.equal(r.$('notice').textContent, receiptState === 'unknown' ? 'Send rejected' : 'Could not stop');
+    assert.equal(r.run('sending'), receiptState !== 'unknown');
+    assert.equal(r.$('query').value, 'Follow-up');
+  });
+}
+
+test('a provisional missing receipt during submit preserves the Stop error', async () => {
+  const r = stopNoticeFixture(), submit = deferred();
+  let state = 'missing';
+  r.fetch((_url, options) => {
+    switch (JSON.parse(options.body).op) {
+      case 'submit': return submit.promise;
+      case 'cancel': return failure(503, 'Could not stop');
+      case 'request-status': return ok({state});
+      default: assert.fail('unexpected RPC');
+    }
+  });
+  r.$('query').value = 'Follow-up';
+  const sending = r.$('composer').onsubmit({preventDefault(){}});
+  await r.$('stop').onclick();
+  await r.run('checkPending(storage.get(key("pending")), generation, key("pending"))');
+  assert.equal(r.$('notice').textContent, 'Could not stop');
+  assert.equal(r.run('sending'), true);
+  state = 'done'; submit.resolve(ok({ok:true})); await sending;
+  assert.equal(r.$('notice').textContent, 'Could not stop');
+  assert.equal(r.run('sending'), false);
+});
+
+function requestReplayFixture() {
+  const r = setup();
+  r.context.EventSource = class {
+    constructor() { this.handlers = new Map(); }
+    addEventListener(name, fn) { this.handlers.set(name, fn); }
+    close() {}
+  };
+  r.run("device='desktop';session='aaaaaa';devices=[{id:device,online:true}];connectStream();source.onopen()");
+  const fireTimer = name => {
+    const id = r.run(name), callback = r.timers.get(id);
+    assert.equal(typeof callback, 'function', name);
+    r.timers.delete(id);
+    callback();
+  };
+  const wire = (name, payload = {}) => {
+    r.run('source').onmessage({data: JSON.stringify({meta: {name}, payload})});
+    fireTimer('frameTimer');
+  };
+  const reset = () => r.run("source.handlers.get('reset')()");
+  wire('hub:replay-done', {activity:true});
+  r.run('source.onerror()');
+  assert.equal(r.run('syncPhase'), 'reconnecting');
+  fireTimer('reconnectTimer');
+  r.run('source.onopen()');
+  reset();
+  return {r, wire, reset};
+}
+
+for (const [statuses, label] of [
+  [['waiting'], '已连接，正在等待回复'],
+  [['waiting', 'retrying', 'invalid'], '正在重试连接'],
+  [['waiting', 'clear'], '正在梳理思路'],
+]) test(`compacted reconnect reconciles request phases ${statuses.join(', ')}`, () => {
+  const {r, wire} = requestReplayFixture();
+  wire('hub:compaction-marker');
+  wire('agent:query', {query:'Current turn'});
+  wire('agent:processing-start');
+  wire('agent:response-segment', {text:'Compacted reply'});
+  wire('agent:processing-done'); // Synthetic terminal in reconstructed history.
+  for (const phase of statuses) wire('agent:request-status', {phase});
+  assert.equal(r.$('activity').parentNode, null);
+  assert.equal(r.$('stop').hidden, true);
+  wire('hub:replay-done', {activity:true});
+  assert.equal(r.$('activity').parentNode, r.$('messages'));
+  assert.equal(r.$('activity-text').textContent, label);
+  assert.equal(r.$('stop').hidden, false);
+  assert.deepEqual(r.replies(), ['Compacted reply']);
+});
+
+for (const [historicalActivity, payload, active] of [
+  [true, {}, true], [false, {}, false], [true, {activity:false}, false],
+]) test(`request phase respects replay activity (history=${historicalActivity}, marker=${JSON.stringify(payload)})`, () => {
+  const {r, wire} = requestReplayFixture();
+  if (historicalActivity) wire('agent:processing-start');
+  wire('agent:request-status', {phase:'waiting'});
+  if (historicalActivity) assert.equal(r.$('activity-text').textContent, '正在梳理思路', 'do not publish the phase before reconciliation');
+  wire('hub:replay-done', payload);
+  assert.equal(r.$('stop').hidden, !active);
+  assert.equal(r.$('activity').parentNode, active ? r.$('messages') : null);
+  if (active) assert.equal(r.$('activity-text').textContent, '已连接，正在等待回复');
+  else {
+    wire('agent:request-status', {phase:'retrying'}); // Late live status while idle.
+    assert.equal(r.$('activity').parentNode, null);
+    wire('agent:processing-start');
+    assert.equal(r.$('activity-text').textContent, '正在梳理思路');
+  }
+});
+
+for (const boundary of ['replacement', 'session switch', 'wire reset', 'branch reset']) {
+  test(`pending replay phase is discarded at ${boundary}`, async () => {
+    const {r, wire, reset} = requestReplayFixture();
+    wire('agent:request-status', {phase:'retrying'});
+    if (boundary === 'replacement') r.run('connectStream();source.onopen()');
+    if (boundary === 'session switch') await r.run("openSession('bbbbbb')");
+    if (boundary === 'wire reset') reset();
+    if (boundary === 'branch reset') wire('hub:branch-switched');
+    wire('hub:replay-done', {activity:true});
+    assert.equal(r.$('activity').parentNode, r.$('messages'));
+    assert.equal(r.$('activity-text').textContent, '正在梳理思路');
+  });
+}
+
+for (const earlierFailure of [true, false]) test(`compaction completion keeps a running turn stoppable (failure already shown=${earlierFailure})`, async () => {
+  const r = stopNoticeFixture(), response = deferred();
+  r.fetch(() => response.promise);
+  const stopping = r.$('stop').onclick();
+  if (earlierFailure) { response.resolve(failure(503, 'Could not stop')); await stopping; }
+  r.send('hub:branch-switched');
+  r.send('hub:compaction-marker');
+  r.send('agent:query', {query:'Current turn'});
+  r.send('agent:processing-start');
+  r.send('agent:response-done');
+  r.send('agent:processing-done');
+  assert.equal(r.$('stop').hidden, true, 'actions are unavailable during replay');
+  r.send('hub:replay-done', {activity:true});
+  if (!earlierFailure) { response.resolve(failure(503, 'Could not stop')); await stopping; }
+  assert.equal(r.$('stop').hidden, false);
+  assert.equal(r.$('notice').textContent, 'Could not stop');
+  r.send('agent:processing-done');
+  assert.equal(r.$('stop').hidden, true);
+  assert.equal(r.$('notice').textContent, '');
+});
+
+test('authoritative idle replay completion overrides a historical start', async () => {
+  const r = stopNoticeFixture();
+  r.fetch(async () => failure(503, 'Could not stop'));
+  await r.$('stop').onclick();
+  r.send('hub:branch-switched'); r.send('agent:processing-start');
+  r.send('hub:replay-done', {activity:false});
+  assert.equal(r.$('stop').hidden, true);
+  assert.equal(r.$('notice').textContent, '');
+});
+
+for (const earlierFailure of [true, false]) test(`reconnect with an idle session settles Stop (failure already shown=${earlierFailure})`, async () => {
+  const r = stopNoticeFixture(), response = deferred();
+  r.fetch(() => response.promise);
+  const stopping = r.$('stop').onclick();
+  if (earlierFailure) { response.resolve(failure(503, 'Could not stop')); await stopping; }
+  r.send('hub:branch-switched'); r.send('agent:processing-start'); r.send('agent:processing-done'); r.send('hub:replay-done');
+  if (!earlierFailure) { response.resolve(failure(503, 'Could not stop')); await stopping; }
+  assert.equal(r.$('notice').textContent, '');
+  assert.equal(r.$('stop').hidden, true);
+});
+
+for (const completion of ['retry', 'agent:cancelled', 'agent:processing-done', 'agent:error']) {
+  for (const unrelated of [false, true]) test(`Stop notice ownership on ${completion} (unrelated=${unrelated})`, async () => {
+    const r = stopNoticeFixture();
+    r.fetch(async () => failure(503, 'Could not stop'));
+    await r.$('stop').onclick();
+    assert.equal(r.$('notice').textContent, 'Could not stop');
+    if (unrelated) r.send('ui:error', {message: 'Storage warning'});
+    if (completion === 'retry') {
+      r.fetch(async () => ok({ok:true})); await r.$('stop').onclick();
+    } else r.send(completion);
+    assert.equal(r.$('notice').textContent, unrelated ? 'Storage warning' : '');
+  });
+}
+
+for (const completion of ['retry', 'live terminal', 'replayed terminal', 'newer failure']) test(`late Stop failure after ${completion}`, async () => {
+  const r = stopNoticeFixture(), pending = deferred();
+  r.fetch(() => pending.promise);
+  const request = r.$('stop').onclick();
+  if (completion === 'retry' || completion === 'newer failure') {
+    r.fetch(async () => completion === 'retry' ? ok({ok:true}) : failure(503, 'Latest Stop failed'));
+    await r.$('stop').onclick();
+  } else if (completion === 'live terminal') {
+    r.send('agent:cancelled'); r.send('agent:processing-start');
+  } else {
+    r.send('hub:branch-switched'); r.send('agent:cancelled');
+    r.send('agent:processing-start'); r.send('hub:replay-done');
+  }
+  pending.resolve(failure(503, 'Earlier Stop failed')); await request;
+  assert.equal(r.$('notice').textContent, {
+    retry:'', 'live terminal':'', 'replayed terminal':'Earlier Stop failed', 'newer failure':'Latest Stop failed',
+  }[completion]);
+});
+
 for(const action of ['image','permission'])for(const change of ['none','switch','replay'])test(`late ${action} errors respect the current message view (${change})`,async()=>{
   const r=setup(),pending=deferred();r.run("user='demo';device='desktop';session='aaaaaa'");r.fetch(()=>pending.promise);
   let button;
@@ -2157,7 +2425,8 @@ for (const mode of ['live', 'compact replay']) {
   const phase = r.run('details');
   assert.notEqual(launchPhase, phase);
   if (mode === 'live') { phase.box.open = true; phase.box.ontoggle(); }
-  send('subagent:done', { subagentId: 'complete', result: 'Finished' });
+  send('subagent:done', { subagentId: 'complete', result: 'Finished',
+    usage: { requests: 3, input: 1950, output: 150, cached: 600, elapsedMs: 4200, estimatedRequests: 1 } });
   send('subagent:done', { subagentId: 'partial', degraded: 'budget', result: 'Some findings' });
   send('agent:cancelled');
   send('agent:processing-done');
@@ -2173,7 +2442,10 @@ for (const mode of ['live', 'compact replay']) {
   assert.equal(worker.status.textContent, '已取消');
   if (mode === 'compact replay') assert.equal(worker.result.detailsOmitted, true);
   assert.equal(phase.callRows.get('agent:partial').status.textContent, '部分完成');
-  assert.equal(phase.callRows.get('agent:complete').status.textContent, '已结束');
+  const complete = phase.callRows.get('agent:complete');
+  assert.equal(complete.status.textContent, '已结束');
+  assert.match(complete.hint.textContent, /3 次 · ↑≈1950 ↓150 · 4\.2 s/);
+  assert.match(complete.hint.title, /缓存输入：600/);
   assert.equal(launchPhase.callRows.get('tool:worker-launch').status.textContent, '已取消');
   assert.equal(launchPhase.tools.has('worker-launch'), false);
   assert.equal(phase.box.dataset.state, 'settled');

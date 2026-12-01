@@ -122,7 +122,7 @@ export default function activate(ctx) {
       if (!['click', 'fill'].includes(action)) throw Error('Unsupported action');
       if (expect !== undefined && (typeof expect !== 'string' || !expect.trim() || expect.length > 160))
         throw Error('Invalid expected result text.');
-      const read = () => call({ op: 'observe', references: false }, signal);
+      const read = (readSignal = signal) => call({ op: 'observe', references: false }, readSignal);
       const evidence = (page) => page.items.find((item) => item.name.trim() === expect.trim());
       if (expect) {
         const before = await read(),
@@ -131,27 +131,26 @@ export default function activate(ctx) {
       }
       const result = await call({ op: action, ref, value, daily }, signal);
       if (!expect) return result;
-      const deadline = Date.now() + 6000;
+      const budget = AbortSignal.timeout(6000);
+      const verification = AbortSignal.any([signal, budget]);
       let interval = 100;
-      do {
-        await delay(interval, undefined, { signal });
-        interval = Math.min(interval * 2, 800);
-        // Observe only after dispatch. A navigation may temporarily destroy the old frame.
-        let page;
+      while (!budget.aborted) {
         try {
-          page = await read();
+          await delay(interval, undefined, { signal: verification });
+          interval = Math.min(interval * 2, 800);
+          const page = await read(verification);
+          verification.throwIfAborted();
+          const match = evidence(page);
+          if (match) return { status: 'verified', url: page.url, observed: match.name };
         } catch (error) {
           signal.throwIfAborted();
-          if (
-            pages.available() &&
-            /navigation|page changed|context.*destroyed|cannot find context/i.test(error.message)
-          )
-            continue;
+          if (budget.aborted) break;
+          // Retry only the read: navigation or a busy renderer can recover.
+          if (pages.available() && (error.code === 'BROWSER_AX_TIMEOUT' ||
+            /navigation|page changed|context.*destroyed|cannot find context/i.test(error.message))) continue;
           return { status: 'unverified', message: 'Observation stopped after dispatch: ' + error.message };
         }
-        const match = evidence(page);
-        if (match) return { status: 'verified', url: page.url, observed: match.name };
-      } while (Date.now() < deadline);
+      }
       return {
         status: 'unverified',
         dispatch: result.status,
@@ -177,7 +176,7 @@ export default function activate(ctx) {
   );
   tool(
     'browser_download',
-    'Click an observed download control after authorization and receive one same-site or blob file (up to 64 MiB, 120 seconds). The actual file is staged privately and requires separate manual confirmation of name, size, digest and preview; plugin automatic approval cannot bypass it. A completed result means the user confirmed that file, not that its triggering click was verified (triggerVerified is false). Reopen with browser_open before another download. Never replay uncertain or denied work automatically.',
+    'Click an observed download control after authorization and receive one same-site or blob file (up to 64 MiB, 120 seconds). The actual file is staged privately and requires separate manual confirmation of name, size, digest and preview; plugin automatic approval cannot bypass it. A completed result means the user confirmed that file, not that its triggering click was verified (triggerVerified is false). When the result says reopenRequired or the host requires recovery, use browser_open before another download; this discards unsaved page state. Never replay uncertain or denied work automatically.',
     { ref: { type: 'string', maxLength: 64 } }, ['ref'],
     async ({ ref }, signal) => call({ op: 'download', ref }, signal), false, true,
   );

@@ -1,0 +1,56 @@
+{
+  "files": [
+    {
+      "path": "src/agent/llm-client.ts",
+      "hunks": [{
+        "before": "    return this.requireClient().chat.completions.create(body as ChatCompletionCreateParamsStreaming, { signal, headers });",
+        "after": "    // The agent loop owns streaming retries and cancellation. Do not multiply its attempts inside the SDK.\n    return this.requireClient().chat.completions.create(body as ChatCompletionCreateParamsStreaming, { signal, headers, maxRetries: 0 });"
+      }]
+    },
+    {
+      "path": "dist/agent/llm-client.js",
+      "hunks": [{
+        "before": "        return this.requireClient().chat.completions.create(body, { signal, headers });",
+        "after": "        // The agent loop owns streaming retries and cancellation. Do not multiply its attempts inside the SDK.\n        return this.requireClient().chat.completions.create(body, { signal, headers, maxRetries: 0 });"
+      }]
+    },
+    {
+      "path": "src/agent/agent-loop.ts",
+      "hunks": [{
+        "before": "    const msg = e.message.toLowerCase();\n\n    // Network errors",
+        "after": "    const sdkHeaders = (e as { headers?: Headers }).headers;\n    const retryHint = sdkHeaders?.get?.(\"x-should-retry\");\n    if (retryHint === \"false\" || retryHint === \"true\") return retryHint === \"true\";\n    const msg = e.message.toLowerCase();\n\n    // Network errors"
+      }, {
+        "before": "    if (status === 429 || status === 500 || status === 502 || status === 503 || status === 529) {",
+        "after": "    if (status === 408 || status === 409 || status === 429 || (status !== undefined && status >= 500 && status <= 599)) {"
+      }, {
+        "before": "      const retryAfter = headers[\"retry-after\"] ?? headers.get?.(\"retry-after\") ?? proxyRetryAfter;",
+        "after": "      const retryMs = headers[\"retry-after-ms\"] ?? headers.get?.(\"retry-after-ms\");\n      if (retryMs != null && Number.isFinite(Number(retryMs)) && Number(retryMs) >= 0 && Number(retryMs) <= 2_147_483_647) return Number(retryMs);\n      const retryAfter = headers[\"retry-after\"] ?? headers.get?.(\"retry-after\") ?? proxyRetryAfter;"
+      }, {
+        "before": "    const iterator = stream[Symbol.asyncIterator]();\n\n    try {\n    while (!signal.aborted) {\n      const next = await raceAbort(() => iterator.next(), signal);\n      if (next.done) break;",
+        "after": "    const iterator = stream[Symbol.asyncIterator]();\n    let iteratorDone = false;\n\n    try {\n    while (!signal.aborted) {\n      const next = await raceAbort(() => iterator.next(), signal);\n      if (next.done) { iteratorDone = true; break; }"
+      }, {
+        "before": "      if (signal.aborted) void Promise.resolve(iterator.return?.()).catch(() => {});",
+        "after": "      if (!iteratorDone) void Promise.resolve().then(() => iterator.return?.()).catch(() => {});"
+      }]
+    },
+    {
+      "path": "dist/agent/agent-loop.js",
+      "hunks": [{
+        "before": "        const msg = e.message.toLowerCase();\n        // Network errors",
+        "after": "        const retryHint = e.headers?.get?.(\"x-should-retry\");\n        if (retryHint === \"false\" || retryHint === \"true\")\n            return retryHint === \"true\";\n        const msg = e.message.toLowerCase();\n        // Network errors"
+      }, {
+        "before": "        if (status === 429 || status === 500 || status === 502 || status === 503 || status === 529) {",
+        "after": "        if (status === 408 || status === 409 || status === 429 || (status !== undefined && status >= 500 && status <= 599)) {"
+      }, {
+        "before": "            const retryAfter = headers[\"retry-after\"] ?? headers.get?.(\"retry-after\") ?? proxyRetryAfter;",
+        "after": "            const retryMs = headers[\"retry-after-ms\"] ?? headers.get?.(\"retry-after-ms\");\n            if (retryMs != null && Number.isFinite(Number(retryMs)) && Number(retryMs) >= 0 && Number(retryMs) <= 2_147_483_647)\n                return Number(retryMs);\n            const retryAfter = headers[\"retry-after\"] ?? headers.get?.(\"retry-after\") ?? proxyRetryAfter;"
+      }, {
+        "before": "        const iterator = stream[Symbol.asyncIterator]();\n        try {\n            while (!signal.aborted) {\n                const next = await raceAbort(() => iterator.next(), signal);\n                if (next.done)\n                    break;",
+        "after": "        const iterator = stream[Symbol.asyncIterator]();\n        let iteratorDone = false;\n        try {\n            while (!signal.aborted) {\n                const next = await raceAbort(() => iterator.next(), signal);\n                if (next.done) {\n                    iteratorDone = true;\n                    break;\n                }"
+      }, {
+        "before": "            if (signal.aborted)\n                void Promise.resolve(iterator.return?.()).catch(() => { });",
+        "after": "            if (!iteratorDone)\n                void Promise.resolve().then(() => iterator.return?.()).catch(() => { });"
+      }]
+    }
+  ]
+}

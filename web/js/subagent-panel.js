@@ -3,15 +3,30 @@ import { t } from "./i18n.js";
 import { escape } from "./utils.js";
 import { currentSessionId, agentInfo } from "./state.js";
 import { activeSession } from "./session-manager.js";
-import { effect } from "../vendor/signals-core.js";
+import { effect, untracked } from "../vendor/signals-core.js";
 import { toast } from "./toast.js";
 import { setModelCache } from "./sse.js";
+import { activeSessionId, activeSessionMeta } from "./store.js";
+import { createCustomSubagentPanel } from "./custom-subagent-panel.js";
 
 const saPanel = document.getElementById("subagent-panel");
 const saToggle = document.getElementById("sa-toggle");
 const saClose = document.getElementById("sa-close");
 const saBody = document.getElementById("sa-body");
 const saTypes = document.getElementById("sa-types");
+const saCustomRoot = document.getElementById("sa-custom");
+const saCustom = saCustomRoot && createCustomSubagentPanel(saCustomRoot);
+if (saCustom) {
+  effect(() => {
+    const sid = activeSessionId.value, projectId = activeSessionMeta.value?.projectId;
+    untracked(() => saCustom.select(sid, projectId));
+  });
+  document.addEventListener("ash:sessions-changed", saCustom.invalidate);
+  document.addEventListener("ash:host-state-changed", event => {
+    const domains = event.detail?.domains;
+    if (!Array.isArray(domains) || domains.some(kind => kind === "sessions" || kind === "projects")) saCustom.invalidate();
+  });
+}
 
 const LS_SA = "ash.sa-open";
 
@@ -562,6 +577,7 @@ export const setSgOpen = (on) => {
     saPanel.removeAttribute("hidden");
     document.querySelector(".app")?.classList.add("sa-open");
     saToggle?.classList.add("active");
+    saCustom?.show();
     // Repeat opens of the same session reuse the rendered cards and
     // selects — only the override values are re-read.  A session switch
     // (or first open) re-renders from scratch.
@@ -572,6 +588,7 @@ export const setSgOpen = (on) => {
     }
   } else {
     saPanel.setAttribute("hidden", "");
+    saCustom?.hide();
     document.querySelector(".app")?.classList.remove("sa-open");
     saToggle?.classList.remove("active");
   }

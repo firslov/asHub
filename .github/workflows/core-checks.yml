@@ -36,6 +36,7 @@ jobs:
         run: node scripts/release-version.cjs
       - run: npm ci
       - run: npm run check:core
+      - run: npm run test:debug-workflow
 
   desktop-ui:
     runs-on: macos-latest
@@ -55,6 +56,7 @@ jobs:
         run: node scripts/release-version.cjs
       - run: npm ci
       - run: npm run build
+      - run: npm run test:debug-workflow
       - run: npm run test:architecture:ui
       - run: npm run test:google:ui
       - run: npm run test:projects:ui

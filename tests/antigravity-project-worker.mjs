@@ -351,6 +351,8 @@ else test('Antigravity reviews require a current project grant and persist only 
   assert.deepEqual((await terminal(afterCancel.taskId)).delivery, delivery);
   await hub.shutdown();
   coordinator.clear();
+  await fsp.cp(path.resolve(import.meta.dirname, '../examples/extensions/project-management'),
+    path.join(home, 'extensions', 'project-management'), { recursive: true });
   await start();
   assert.deepEqual((await terminal(first.taskId)).delivery, delivery, 'receipt survives restart');
   assert.equal(hub.antigravityReviewPolicy(project).enabled, true, 'project authorization survives restart');
@@ -368,6 +370,31 @@ else test('Antigravity reviews require a current project grant and persist only 
   access = coordinator.get(owner).conversationAccess;
   const restored = await run('after restart');
   assert.deepEqual((await terminal(restored.taskId)).delivery, delivery);
+  const installed = (await request('/api/extensions')).features.find(feature => feature.name === '项目管理');
+  assert.equal(installed?.state, 'active', JSON.stringify(await request('/api/extensions')));
+  const { DatabaseSync } = await import('node:sqlite');
+  const reviewerText = 'Check this synthetic paragraph: today is Monday.';
+  const reviewStep = { id: 'review', member: worker, output: 'text comments', criteria: 'assess consistency',
+    mode: 'inline-review', dependsOn: [], autoReviewMaterial: reviewerText };
+  const db = new DatabaseSync(path.join(home, 'hub-sessions', 'plugin-data', encodeURIComponent(installed.pluginId), 'work.sqlite'));
+  try {
+    db.prepare('INSERT INTO work VALUES(?,?,?,?)').run(project, owner, 'auto-fixture', JSON.stringify({
+      spec: { goal: 'Synthetic automatic review', steps: [reviewStep] }, goal: 'Synthetic automatic review',
+      steps: [{ ...reviewStep, attempts: [] }],
+    }));
+    const progress = `/api/plugin-resources/${installed.pluginId}/ashub-project-progress?projectId=${project}`;
+    const action = (await request(progress)).view.rows.find(row => row.title === 'auto-fixture').actions[0];
+    const preview = (await request(progress, { action: action.id, values: action.values })).confirmation;
+    assert(preview.preview.fields.some(field => field.value === reviewerText && field.label.includes(worker)));
+    assert.equal(rows().filter(row => row.event === 'prompt' && row.material === reviewerText).length, 0);
+    await request(progress, { confirm: preview.id });
+    const attempt = await until('linked automatic review', () => JSON.parse(db.prepare('SELECT data FROM work WHERE name=?').get('auto-fixture').data)
+      .steps[0].attempts.find(attempt => attempt.taskId));
+    assert.deepEqual((await terminal(attempt.taskId)).delivery, delivery);
+    assert.equal(rows().filter(row => row.event === 'prompt' && row.material === reviewerText).length, 1);
+    assert.equal(attempt.review, undefined);
+    await request(`/${owner}/cancel`, {});
+  } finally { db.close(); }
   const sessions = rows().filter(row => row.event === 'session/new');
   assert(sessions.every(row => row.mcpServers.length === 0));
   assert.equal(new Set(sessions.map(row => row.sessionId)).size, sessions.length);

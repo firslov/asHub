@@ -7,8 +7,9 @@ const compareId = (a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 const dateFor = value => new Date(Number.isFinite(value) ? value : 0);
 
 export function findSidebarItems(projects, sessions, value, translate = t, locale = lang.peek()) {
-  const query = pathKey(value);
+  const query = textKey(value);
   if (!query) return { projects: [], sessions: [] };
+  const pathQuery = pathKey(query);
   const byId = new Map(projects.map(p => [p.id, p]));
   const membership = new Map();
   const titleCounts = new Map(), directoryCounts = new Map();
@@ -22,8 +23,8 @@ export function findSidebarItems(projects, sessions, value, translate = t, local
     titleCounts.set(titleKey, (titleCounts.get(titleKey) ?? 0) + 1);
     directoryCounts.set(dirKey, (directoryCounts.get(dirKey) ?? 0) + 1);
     const rank = key === query ? 0 : key.startsWith(query) ? 1 : key.includes(query) ? 2
-      : pathKey(cwd).includes(query) ? 3
-      : (projectId && (textKey(context).includes(query) || pathKey(projectCwd).includes(query))) ? 4 : -1;
+      : pathKey(cwd).includes(pathQuery) ? 3
+      : (projectId && (textKey(context).includes(query) || pathKey(projectCwd).includes(pathQuery))) ? 4 : -1;
     if (rank < 0) return;
     candidates.push({ type, id, title, cwd, context, projectId, rank, titleKey, dirKey, timestamp });
   }
@@ -83,6 +84,13 @@ export function initUnifiedSidebarSearch({ input, results, onSelect, onDismiss }
     for (const [i, { node }] of entries.entries()) node.setAttribute('aria-selected', String(index === i));
     if (scroll) entry?.node.scrollIntoView({ block: 'nearest' });
   }
+  function verticalOffset(option) {
+    const { top, bottom } = option.getBoundingClientRect();
+    const visibleTop = results.getBoundingClientRect().top + results.clientTop;
+    const visibleBottom = visibleTop + results.clientHeight;
+    if (top < visibleTop) return top - visibleTop;
+    return Math.max(0, bottom - visibleBottom);
+  }
   function render() {
     if (!open || composing) return;
     const locale = lang.value;
@@ -90,6 +98,8 @@ export function initUnifiedSidebarSearch({ input, results, onSelect, onDismiss }
     const next = JSON.stringify([query, locale, ...Object.values(hits).map(choices => choices.map(x => [keyOf(x), x.projectId, x.title, x.detail, x.cwd]))]);
     if (next === signature) return;
     signature = next;
+    const previous = document.activeElement === input && activeKey ? entries.find(({ hit }) => keyOf(hit) === activeKey) : null;
+    const keepVisible = previous && verticalOffset(previous.node) === 0;
     const groups = [];
     entries = [];
     for (const [name, choices] of Object.entries(hits)) {
@@ -120,8 +130,11 @@ export function initUnifiedSidebarSearch({ input, results, onSelect, onDismiss }
     message.hidden = !!entries.length;
     message.textContent = entries.length ? '' : t(query.trim() ? 'sidebar.find.noMatch' : 'sidebar.find.hint');
     input.setAttribute('aria-expanded', String(!!entries.length));
-    const selected = entries.findIndex(({ hit }) => keyOf(hit) === activeKey);
-    setActive(Math.max(0, selected));
+    const selected = Math.max(0, entries.findIndex(({ hit }) => keyOf(hit) === activeKey));
+    setActive(selected);
+    // Keep the keyboard selection visible when a refresh moves it, without
+    // undoing a user's deliberate scroll away from the previous selection.
+    if (keepVisible && entries[selected]) results.scrollTop += verticalOffset(entries[selected].node);
   }
   function setQuery(value) {
     if (query !== value) { query = value; activeKey = ''; results.scrollTop = 0; }

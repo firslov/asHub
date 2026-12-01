@@ -24,6 +24,7 @@ import { createHostAccess } from "./services/host-service.js";
 import { createConversationAccess } from "./services/conversation-service.js";
 import { SessionService } from "./services/session-service.js";
 import { ProjectService } from "./services/project-service.js";
+import { projectWorkerGrant } from "./services/project-worker-policy.js";
 import { HostEvents } from "./services/host-events.js";
 import { handleHostQuery, HOST_CAPABILITIES } from "./transport/host-http.js";
 import { PluginInstaller, MAX_PLUGIN_ZIP } from './plugin-installer.js';
@@ -46,13 +47,14 @@ import { ImageResources } from "./image-resources.js";
  * AcpBridge, or anything else conforming to ./bridges/types.ts).
  */
 import { ProjectStore } from "./projects.js";
+import { CUSTOM_SUBAGENT_TOOLS, CustomSubagentError, CustomSubagentStore, customWriteTargetAllowed, prepareCustomWriteGrant } from "./custom-subagents.js";
 import type { ConversationAccess } from "./bridges/types.js";
 import { SharedConversations, type ArchivedMessage, type ResolveArchiveCwd } from './extensions/shared-conversations.js';
 import { DeviceMigrationConflict, legacyMobileFeature, loadLegacyMobile, migrateDeviceInterconnect } from './remote/migration.js';
 import type { MobileAccessExtension } from "./remote/extension.js";
 import type { RemoteSecretStore } from "./remote/connector.js";
 import { DEEPSEEK_MODELS } from "./providers/deepseek.js";
-import { BackendUnavailable, allowsProvider, initializeIntegrations, integrationProviders, optionalProvider, reservedProvider, setIntegrationEnabled, INTEGRATIONS_DISABLED, type ConversationBackend, type ProjectWorkerBackend } from './integrations.js';
+import { BackendUnavailable, allowsProvider, initializeIntegrations, integrationAvailabilityRevision, integrationProviders, optionalProvider, reservedProvider, setIntegrationEnabled, INTEGRATIONS_DISABLED, type ConversationBackend, type ProjectWorkerBackend } from './integrations.js';
 import { codexCatalogVersion, codexStatus } from "./providers/codex.js";
 import * as http from "node:http";
 import { settingsValidationError } from "./config-validation.js";
@@ -938,7 +940,20 @@ export function startHub(opts: HubOpts): {
       const kind = bridgeOpts.kind ?? 'agent';
       const unavailable = backendUnavailable({ ...bridgeOpts, kind }, opts);
       if (unavailable) throw new BackendUnavailable(unavailable);
-      return (chatBackends.get(kind)?.makeBridge ?? makeBridge)(bridgeOpts);
+      const id = bridgeOpts.sessionId;
+      return (chatBackends.get(kind)?.makeBridge ?? makeBridge)({ ...bridgeOpts,
+        customSubagents: kind === 'agent' && !bridgeOpts.projectWorker && id ? () => {
+          const project = customProjectFor(id);
+          return project ? { projectId: project.id, profiles: customSubagents.read(project.id).profiles.map(({ generated: _generated, writeGrant: _grant, ...profile }) => profile) } : undefined;
+        } : undefined,
+        saveGeneratedSubagent: kind === 'agent' && !bridgeOpts.projectWorker && id ? (draft, approve, signal, writePaths) => saveGeneratedSubagent(id, draft, approve, signal, writePaths) : undefined,
+        customSubagentWriteAllowed: kind === 'agent' && !bridgeOpts.projectWorker && id ? (projectId, roleId, target) => {
+          const project = customProjectFor(id);
+          if (project?.id !== projectId || !project.cwd) return false;
+          const grant = customSubagents.read(projectId).profiles.find(p => p.id === roleId)?.writeGrant;
+          return !!grant && customWriteTargetAllowed(grant, project.cwd, target, path.dirname(SESSIONS_DIR));
+        } : undefined,
+      });
     }, signal: lifecycle.signal, historyWriterLifecycle: id => ({
     shutdownSignal: historyShutdown.signal,
     onRecoveryRequired: () => { historiesRequiringRecovery.add(id); },
@@ -951,12 +966,56 @@ export function startHub(opts: HubOpts): {
   }) };
   const hostEvents = new HostEvents();
   const sessionService = new SessionService({ events: hostEvents, busy: sessionBusy, thinking: sessionThinkingLevel,
-    projectTaskProfile: kind => opts.projectSessionBackends?.find(backend => backend.kind === kind)?.taskProfile });
+    projectTaskProfile: kind => opts.projectSessionBackends?.find(backend => backend.kind === kind)?.taskProfile,
+    projectTaskAuthorized: (kind, projectId): boolean => {
+      const backend = opts.projectSessionBackends?.find(backend => backend.kind === kind);
+      return !!backend && !!projectWorkerGrant(projects, projectId, backend);
+    } });
   const sessions = sessionService.sessions;
   sessionServices.set(sessions, sessionService);
   const projects = new ProjectService(path.join(SESSIONS_DIR, "projects.json"), {
     sessions, events: hostEvents, deleteSession: id => deleteSession(sessions, id), expandHome,
   });
+  const customSubagents = new CustomSubagentStore(path.join(SESSIONS_DIR, 'custom-subagents'));
+  const customProjectFor = (id: string) => {
+    const s = sessions.get(id);
+    if (lifecycle.signal.aborted || projects.isDeleting() || s?.kind !== 'agent' || s.projectWorker || s._closed || s._closing || s._hostOperation) return undefined;
+    return projects.list().find(project => project.sessionIds.includes(id));
+  };
+  const saveGeneratedSubagent = async (id: string, draft: unknown, approve: import('./host-operations.js').Approve, signal: AbortSignal, writePaths?: unknown) => {
+    const guard = AbortSignal.any([signal, lifecycle.signal]);
+    guard.throwIfAborted();
+    const session = sessions.get(id), bridge = session?.bridge;
+    const project = customProjectFor(id);
+    if (!session || !bridge || !project) throw new CustomSubagentError('An active project conversation is required', 409);
+    const privateDir = path.dirname(SESSIONS_DIR);
+    const grant = writePaths === undefined ? undefined : prepareCustomWriteGrant(writePaths, project.cwd ?? '', privateDir);
+    const prepared = customSubagents.prepareGenerated(project.id, draft, grant);
+    const profile = prepared.profile;
+    if (await approve({ manualOnly: true, scope: 'once', title: '保存自定义子代理 / Save custom subagent',
+      description: grant ? '批准后，此角色写入下列文件不再逐次确认，直至撤销或修改角色；不会立即运行。 / This role can write the listed files without further prompts until revoked or edited. It will not run now.'
+        : '仅保存角色，不启动子代理或授予权限。 / Save this role without running it or granting permissions.',
+      items: [{ title: '保存自定义子代理 / Save custom subagent', fields: [
+        { label: '名称 / Name', value: profile.name }, { label: '项目 / Project', value: project.name },
+        { label: '说明 / Description', value: profile.description },
+        { label: '可用工具 / Tools', value: profile.tools.join(', ') || '无 / None' },
+        { label: '最大迭代 / Max iterations', value: String(profile.maxIterations) },
+        { label: 'Token 预算 / Token budget', value: String(profile.budgetTokens) },
+        ...(grant ? [{ label: '项目目录 / Project directory', value: grant.root },
+          { label: '预授权写入文件 / Preapproved write files', value: grant.paths.join('\n') }] : []),
+        { label: '角色指令 / Instructions', value: profile.systemPrompt },
+      ] }],
+    }, guard) !== true) return undefined;
+    guard.throwIfAborted();
+    const current = customProjectFor(id);
+    if (sessions.get(id) !== session || session.bridge !== bridge || current?.id !== project.id || current.name !== project.name ||
+        (grant && !grant.paths.every(file => customWriteTargetAllowed(grant, current.cwd ?? '', path.join(grant.root, file), privateDir))))
+      throw new CustomSubagentError('Project or conversation changed. No role was saved.', 409);
+    // The comparison against the previewed revision and the commit are synchronous.
+    const saved = prepared.commit().profiles.at(-1)!;
+    hostEvents.publish('projects', project.id);
+    return saved;
+  };
   // Establish a durable lower bound before future conversation messages arrive.
   try { projects.observeNameHistory(); }
   catch { console.warn('[hub] Could not initialize project name history.'); }
@@ -1054,6 +1113,14 @@ export function startHub(opts: HubOpts): {
       const session = sessions.get(id);
       return session && session.kind === 'agent' && !session._closed && !session._closing
         ? { title: session.title, binding: JSON.stringify([session.id, session.cwd]), projectId: projects.list().find(p => p.sessionIds.includes(id))?.id } : undefined;
+    },
+    reviewTarget: (id, projectId) => {
+      const s = sessions.get(id);
+      const group = projects.list().find(p => p.id === projectId && p.sessionIds.includes(id));
+      const backend = s?.projectWorker && opts.projectSessionBackends?.find(b => b.kind === s.kind);
+      const grant = group && backend && projectWorkerGrant(projects, projectId, backend);
+      if (!s || !group || !backend || !grant || s._closing || s._closed || s.backendUnavailable) return;
+      return { title: s.title, binding: JSON.stringify([s.id, s.cwd, group.cwd, backend.id, grant]) };
     },
     busy: id => { const s = sessions.get(id); return !s || sessionBusy(s) || !!s._hostOperation; },
     async dispatch(d, before, settled) {
@@ -1179,6 +1246,16 @@ export function startHub(opts: HubOpts): {
           } })} : {}),
           activities: pluginActivities.bind(id, context.signal),
           collaboration: Object.freeze({
+            ...(manifest.id === 'ashub-project-management' ? { async dispatchInlineReview({ grantId, owner, projectId, recipientId, requestKey, message, before }: {
+              grantId: string; owner: string; projectId: string; recipientId: string; requestKey: string; message: string; before(): void;
+            }) {
+              const signal = context.signal;
+              const validate = () => extensionMessages.assertInlineReview(id, grantId, owner, projectId, { recipientId, requestKey, message }, signal);
+              validate();
+              const access = opts.conversationAccess!(owner);
+              await access.send(recipientId, message, signal, requestKey, { admit: () => { validate(); before(); }, externalSend: validate });
+              return access.dispatchReceipt!({ requestKey }, signal);
+            } } : {}),
             snapshot: (owner: string) => {
               context.signal.throwIfAborted();
               const project = projects.list().find(p => p.sessionIds.includes(owner));
@@ -1383,6 +1460,11 @@ export function startHub(opts: HubOpts): {
     }
     if (req.method === "GET" && url.startsWith("/api/models")) return getModels(req, res, sessions);
     if (req.method === "GET" && url === "/sessions") return listSessions(res, sessions, projects);
+    const customSubagentRoute = url.match(/^\/api\/sessions\/([0-9a-f]{4,32})\/sa-custom$/);
+    if (customSubagentRoute) {
+      const id = customSubagentRoute[1]!;
+      return customSubagentEndpoint(req, res, customSubagents, () => customProjectFor(id)?.id, projectId => hostEvents.publish('projects', projectId));
+    }
     if (req.method === "GET" && url === "/api/sessions/archived") return listArchivedSessions(res);
     const archivedHistory = req.method === "GET" && url.match(/^\/api\/sessions\/archived\/([0-9a-f]{4,32})\/history$/);
     if (archivedHistory) return readArchivedHistory(res, sessions, archivedHistory[1]!);
@@ -1739,6 +1821,7 @@ let _serverModelCache: {
 const SERVER_MODEL_CACHE_TTL = 30_000; // 30 seconds
 let _serverModelGeneration = 0;
 let _codexModelStatus = "";
+let _modelIntegrationRevision = 0;
 
 function scheduleOpenRouterRefresh(sessions: Map<string, Session>): void {
   const generation = _serverModelGeneration;
@@ -1772,8 +1855,10 @@ async function getModels(
 ): Promise<void> {
   const raw = req.url!.split("/api/models")[1] ?? "";
   const status = codexCatalogVersion();
-  if (status !== _codexModelStatus) {
+  const integrationRevision = integrationAvailabilityRevision();
+  if (status !== _codexModelStatus || integrationRevision !== _modelIntegrationRevision) {
     _codexModelStatus = status;
+    _modelIntegrationRevision = integrationRevision;
     invalidateServerModelCache();
   }
   const single = raw.startsWith("/") ? raw.slice(1).split("?")[0] : "";
@@ -1817,7 +1902,7 @@ async function getModels(
     }
 
     // Do not return or cache a catalog read before the latest invalidation.
-    if (generation !== _serverModelGeneration) return getModels(req, res, sessions);
+    if (generation !== _serverModelGeneration || integrationRevision !== integrationAvailabilityRevision()) return getModels(req, res, sessions);
 
     const byName = new Map(bridgeModels);
     const settingsProviders = new Set([...listAllProviders().map(({ id }) => id), ...integrationProviders().map(({id}) => id)]);
@@ -3228,6 +3313,8 @@ async function listFiles(res: http.ServerResponse, session: Session, subdir?: st
   res.end(JSON.stringify({ cwd: targetDir, files }));
 }
 
+const detachSseSubscription = new WeakMap<http.ServerResponse, (session: Session) => void>();
+
 async function deleteSession(sessions: Map<string, Session>, id: string, approvedOperation = false): Promise<void> {
   if (sessions.get(id)?._hostOperation && !approvedOperation) throw new Error("Conversation operation in progress");
   let pending = _pendingDeletes.get(id);
@@ -3247,9 +3334,15 @@ async function deleteSession(sessions: Map<string, Session>, id: string, approve
         session._deletingFiles = true;
         session._cancelRestore?.();
         stopIdleWatchdog(session);
-        try { session.bridge?.close(); } catch {}
-        for (const r of session.sseClients) { try { r.end(); } catch {} }
+        // Detach before closing the bridge: its onClose may end any responses
+        // still registered on this session.
+        for (const r of session.sseClients) {
+          const detach = detachSseSubscription.get(r);
+          if (detach) detach(session);
+          else { try { r.end(); } catch {} }
+        }
         session.sseClients.clear();
+        try { session.bridge?.close(); } catch {}
         sessions.delete(id);
       }
       const buf = _writeBufs.get(id);
@@ -3358,18 +3451,41 @@ async function openSseMulti(
   const writer = getSseWriter(res);
   writer.write(`: connected ${subs.length}\n\n`);
 
+  const uniqueSubs = subs.filter((sub, index) => subs.findIndex(other => other.id === sub.id) === index)
+    .map(sub => ({ ...sub, session: sessions.get(sub.id) }));
+  // Count known subscriptions before any lazy restore yields, not just those
+  // already attached to receive live frames. Missing IDs still get error frames.
+  const remaining = new Set(uniqueSubs.flatMap(({ session }) => session ? [session] : []));
   let disconnected = false;
-  const attached = new Set<Session>();
+  let ending: Promise<void> | undefined;
   const cleanup = () => {
     disconnected = true;
-    for (const session of attached) session.sseClients.delete(res);
-    attached.clear();
+    detachSseSubscription.delete(res);
+    req.off("close", cleanup);
+    res.off("close", cleanup);
+    res.off("finish", cleanup);
+    for (const session of remaining) session.sseClients.delete(res);
+    remaining.clear();
   };
   req.on("close", cleanup);
   res.on("close", cleanup);
-  await Promise.all(subs.filter((sub, index) => subs.findIndex(other => other.id === sub.id) === index).map(async ({ id, tail, cursor }) => {
+  res.on("finish", cleanup);
+  const isOpen = () => !disconnected && !writer.closed && !res.writableEnded && !res.destroyed;
+  const detach = (session: Session) => {
+    session.sseClients.delete(res);
+    if (remaining.delete(session) && !remaining.size && isOpen()) {
+      ending = writer.flush().then(flushed => { if (flushed && isOpen()) res.end(); });
+    }
+  };
+  detachSseSubscription.set(res, detach);
+  const canAttach = (session: Session) => {
+    if (!isOpen()) return false;
+    if (!session._closed && !session._closing) return true;
+    detach(session);
+    return false;
+  };
+  await Promise.all(uniqueSubs.map(async ({ id, tail, cursor, session }) => {
     const since = cursor ?? globalSince;
-    const session = sessions.get(id);
     if (!session) {
       const errFrame = `id: ${nextFrameId()}\ndata: ${JSON.stringify({ meta: { source: id, ts: Date.now(), name: "ui:error" }, payload: { message: "Session not found." } })}\n\n`;
       try { writer.write(errFrame); } catch {}
@@ -3394,7 +3510,7 @@ async function openSseMulti(
       }
       // Keep persisted history readable even when the remote backend cannot resume.
     }
-    if (disconnected || writer.closed || res.writableEnded || session._closed || session._closing) return;
+    if (!canAttach(session)) return;
     if (tail > 0) {
       if (session.hasUnread) { session.hasUnread = false; session._onHostChange?.("read"); }
       // Persist any text emitted since the last flush (an in-flight turn's
@@ -3419,8 +3535,9 @@ async function openSseMulti(
         try { writer.write(sseFrame({ source: id, ts: Date.now(), name }, payload)); } catch { return; }
       }
       try { writer.write(sseFrame({ source: id, ts: Date.now(), name: "agent:request-status" }, session.lastRequestStatus ?? { phase: "clear" })); } catch { return; }
+      // A reconnect can read the same synthetic terminal after a live compaction.
       const doneMeta = { source: id, ts: Date.now(), name: "hub:replay-done" };
-      try { writer.write(`id: ${nextFrameId()}\ndata: ${JSON.stringify({ meta: doneMeta })}\n\n`); } catch { return; }
+      try { writer.write(sseFrame(doneMeta, { activity: session.isProcessing })); } catch { return; }
     } else if (since > 0) {
       // Only clear hasUnread once this connection has actually received the
       // missed frames — clearing up-front would lose the unread badge if
@@ -3455,13 +3572,12 @@ async function openSseMulti(
       if (sentAny && session.hasUnread) { session.hasUnread = false; session._onHostChange?.("read"); }
       try { writer.write(sseFrame({ source: id, ts: Date.now(), name: "agent:request-status" }, session.lastRequestStatus ?? { phase: "clear" })); } catch { return; }
     }
-    if (disconnected || writer.closed || res.writableEnded || session._closed || session._closing) return;
+    if (!canAttach(session)) return;
     session.sseClients.add(res);
-    attached.add(session);
   }));
   // Attach live subscriptions before waiting: events emitted during a slow
   // replay stay behind the captured history and its terminal marker.
-  await writer.flush();
+  await (ending ?? writer.flush());
 }
 
 async function ptyInput(req: http.IncomingMessage, res: http.ServerResponse, session: Session): Promise<void> {
@@ -4577,7 +4693,9 @@ async function rebuildReplay(
   // Terminal marker so clients can mount the rebuilt batch atomically.
   // Mirrors openSseMulti's replay-done: broadcast-only, never buffered or
   // persisted (the name is deliberately not in REPLAY_NAMES).
-  pushFrame(session, "hub:replay-done", sseFrame({ source: session.id, ts: Date.now(), name: "hub:replay-done" }, {}));
+  // Synthetic terminals close the rendered history, not a live turn that
+  // triggered compaction. Snapshot live activity at this replay boundary.
+  pushFrame(session, "hub:replay-done", sseFrame({ source: session.id, ts: Date.now(), name: "hub:replay-done" }, { activity: session.isProcessing }));
   await persistReplayFile(session.id, frames);
 }
 
@@ -4914,6 +5032,47 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, root: 
       res.end(data);
     });
   });
+}
+
+async function customSubagentEndpoint(req: http.IncomingMessage, res: http.ServerResponse, store: CustomSubagentStore, projectFor: () => string | undefined, changed: (projectId: string) => void): Promise<void> {
+  const send = (status: number, payload: object) => {
+    res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(payload));
+  };
+  const success = (projectId: string, snapshot: ReturnType<CustomSubagentStore['read']>) => send(200,
+    { available: true, projectId, revision: snapshot.revision, profiles: snapshot.profiles.map(({ writeGrant, ...profile }) => ({ ...profile,
+      ...(writeGrant ? { writePaths: writeGrant.paths, writeRoot: writeGrant.root } : {}),
+    })), tools: CUSTOM_SUBAGENT_TOOLS });
+  try {
+    if (req.method === 'GET') {
+      const projectId = projectFor();
+      if (!projectId) return send(200, { available: false, profiles: [], tools: [] });
+      return success(projectId, store.read(projectId));
+    }
+    if (req.method !== 'POST' && req.method !== 'DELETE' && req.method !== 'PATCH') {
+      res.setHeader('Allow', 'GET, POST, DELETE, PATCH');
+      return send(405, { error: 'Method not allowed' });
+    }
+    if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] ?? '')) return send(415, { error: 'Expected JSON' });
+    const before = projectFor();
+    if (!before) return send(409, { error: 'Current project is unavailable' });
+    const body = await readLimitedBody(req, 96 * 1024);
+    let input: Record<string, unknown>;
+    try { input = JSON.parse(body.toString('utf8')); } catch { return send(400, { error: 'Invalid JSON' }); }
+    const key = req.method === 'POST' ? 'profile' : 'id';
+    if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length !== 3 ||
+        !['projectId', 'revision', key].every(field => Object.hasOwn(input, field))) return send(400, { error: 'Invalid profile request' });
+    // No await between scope revalidation, revision check and atomic write.
+    if (input.projectId !== before || projectFor() !== before) return send(409, { error: 'Current project changed' });
+    const snapshot = store.mutate(before, input.revision, req.method === 'POST' ? { save: input.profile }
+      : req.method === 'PATCH' ? { revoke: input.id } : { remove: input.id });
+    changed(before);
+    return success(before, snapshot);
+  } catch (error) {
+    if (error instanceof CustomSubagentError) return send(error.status, { error: error.message });
+    if ((error as { status?: unknown }).status === 413) return send(413, { error: 'Profile request too large' });
+    return send(503, { error: 'Custom subagent settings are unavailable' });
+  }
 }
 
 async function setSubagentModel(req: http.IncomingMessage, res: http.ServerResponse, session: Session): Promise<void> {

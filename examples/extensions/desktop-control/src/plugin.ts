@@ -1,7 +1,7 @@
 import { isChildExecution } from './isolation.js';
 import type { ToolDefinition } from 'agent-sh';
 type ToolResult = Awaited<ReturnType<ToolDefinition['execute']>>;
-import { StaleWindowCaptureError, type DesktopService } from './service.js';
+import { MissingWindowCaptureError, StaleWindowCaptureError, type DesktopService } from './service.js';
 import { dataOf } from './mcp.js';
 import { describeDesktopWindow } from './approval-window.js';
 const schema = (properties: Record<string, unknown>, required: string[] = []) => ({ type: 'object', properties, required, additionalProperties: false });
@@ -47,13 +47,19 @@ export function activateDesktopControl(ctx: any, service: DesktopService): void 
       async execute(args, _chunk, execution) {
         if (isChildExecution()) return { content: 'Desktop control belongs to the main conversation; ask it to perform this operation.', exitCode: 1, isError: true };
         if (turn.signal.aborted) turn = new AbortController();
-        const signals = [lifetime.signal, turn.signal, service.cancellationSignal]; if (execution?.signal) signals.push(execution.signal);
+        const syncing = service.syncSettings();
+        const turnSignal = turn.signal, settingsSignal = service.cancellationSignal;
+        const signals = [lifetime.signal, turnSignal, settingsSignal]; if (execution?.signal) signals.push(execution.signal);
         const signal = AbortSignal.any(signals);
         try {
+          await syncing;
           if (signal.aborted) throw Error('Cancelled');
           return await fn(args, signal);
         } catch (e) {
-          if (!(e instanceof StaleWindowCaptureError)) await service.finish(owner);
+          // A retired turn or settings generation was already cleaned up. Do not
+          // release a replacement task owned by the same conversation.
+          if (!settingsSignal.aborted && !turnSignal.aborted &&
+              (signal.aborted || !(e instanceof MissingWindowCaptureError || e instanceof StaleWindowCaptureError))) await service.finish(owner);
           return { content: (e as Error).message, exitCode: 1, isError: true };
         }
       },

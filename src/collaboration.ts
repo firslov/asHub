@@ -39,18 +39,27 @@ export interface CollaborationTask {
   id: string; sourceId: string; recipientId: string; message: string; query: string;
   revision?: number; signals?: TaskSignal[]; delivery?: TaskDelivery; supplements?: TaskSupplement[]; queueId?: string;
   state: TaskState; createdAt: number; updatedAt: number; text: string; error?: string;
+  startedAt?: number; finishedAt?: number;
   dispatch?: { requestKey: string; projectId: string };
 }
 export const validDispatchKey = (value: unknown): value is string =>
   typeof value === "string" && /^[A-Za-z0-9_-]{8,100}$/.test(value);
 const taskStates: TaskState[] = ["queued", "running", "completed", "failed", "cancelled", "interrupted"];
+const isTimestamp = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
+function taskTiming(task: CollaborationTask) {
+  const { createdAt, startedAt, finishedAt } = task;
+  return { createdAt, startedAt, finishedAt,
+    ...(startedAt !== undefined && startedAt >= createdAt ? { queueMs: startedAt - createdAt } : {}),
+    ...(startedAt !== undefined && finishedAt !== undefined && finishedAt >= startedAt ? { runMs: finishedAt - startedAt } : {}) };
+}
 function validReceipt(task: unknown): task is CollaborationTask {
   if (!task || typeof task !== "object") return false;
   const value = task as Record<string, unknown>;
   const dispatch = value.dispatch as CollaborationTask["dispatch"];
   return ["id", "sourceId", "recipientId", "message", "query", "text"].every(k => typeof value[k] === "string")
     && taskStates.includes(value.state as TaskState)
-    && [value.createdAt, value.updatedAt].every(n => typeof n === "number" && Number.isFinite(n) && n >= 0)
+    && [value.createdAt, value.updatedAt].every(isTimestamp)
+    && [value.startedAt, value.finishedAt].every(n => n === undefined || isTimestamp(n))
     && (value.revision === undefined || (Number.isSafeInteger(value.revision) && (value.revision as number) >= 0))
     && (value.queueId === undefined || typeof value.queueId === "string")
     && (dispatch === undefined || (!!dispatch && validDispatchKey(dispatch.requestKey) &&
@@ -73,13 +82,16 @@ export const taskTerminal = (state: TaskState) => state !== "queued" && state !=
 /** Local task receipts, independent of conversation compaction and replay. */
 export class CollaborationTasks {
   private tasks = new Map<string, CollaborationTask>();
+  private taskIdsBySource = new Map<string, Set<string>>();
   private active = new Map<string, string>();
   private chunks = new Set<string>();
+  // Live-only: never write uncertainty into a receipt that was saved successfully.
+  private unsavedTerminal = new Set<string>();
   private listeners = new Set<() => void>();
   private observers = new Set<() => void>();
   /** Metadata only; durable receipts remain the source of truth after reconnect. */
   snapshot(sourceId: string) {
-    return this.list().filter(t => t.sourceId === sourceId).map(t => this.status(t.id));
+    return this.bySource(sourceId).map(t => this.status(t.id));
   }
   subscribe(listener: () => void) { this.observers.add(listener); return () => { this.observers.delete(listener); }; }
   constructor(private directory: string) {
@@ -89,7 +101,7 @@ export class CollaborationTasks {
       try {
         const task: unknown = JSON.parse(fs.readFileSync(path.join(directory, name), "utf8"));
         if (!validReceipt(task) || task.id + ".json" !== name) throw new Error("Invalid collaboration receipt");
-        this.tasks.set(task.id, task);
+        this.remember(task);
         // The send was recorded before injection. A pending/uncertain receipt
         // (or one interrupted by an older host) cannot prove that the supplement
         // did not reach the model before the consumption save failed.
@@ -106,7 +118,7 @@ export class CollaborationTasks {
         if (interrupted || staleDelivery) {
           task.updatedAt = Date.now(); task.revision = (task.revision ?? 0) + 1;
         }
-        if (interrupted || staleDelivery || pending) this.save(task);
+        if (interrupted || staleDelivery || pending) this.saveTransition(task);
       } catch (e) { console.error("[collaboration] unreadable receipt retained:", name, e); }
     }
   }
@@ -115,11 +127,34 @@ export class CollaborationTasks {
     const file = path.join(this.directory, task.id + ".json"), tmp = file + ".tmp";
     try { fs.writeFileSync(tmp, JSON.stringify(task), { mode: 0o600, flush }); fs.renameSync(tmp, file); }
     finally { try { fs.unlinkSync(tmp); } catch {} }
+    this.unsavedTerminal.delete(task.id);
+  }
+  private saveTransition(task: CollaborationTask) {
+    try { this.save(task); }
+    catch (e) {
+      if (taskTerminal(task.state)) this.unsavedTerminal.add(task.id);
+      throw e;
+    }
   }
   create(sourceId: string, recipientId: string, message: string, query: string, id: string = randomUUID(), dispatch?: CollaborationTask["dispatch"]) {
     if (dispatch && this.findDispatch(id)) throw new Error("Dispatch already exists");
     const task: CollaborationTask = { id, sourceId, recipientId, message, query, state: "queued", revision: 0, createdAt: Date.now(), updatedAt: Date.now(), text: "", ...(dispatch ? { dispatch } : {}) };
-    this.save(task, !!dispatch); this.tasks.set(id, task); return task;
+    this.save(task, !!dispatch); this.remember(task); return task;
+  }
+  private remember(task: CollaborationTask) {
+    const previous = this.tasks.get(task.id);
+    if (previous && previous.sourceId !== task.sourceId) {
+      const priorIds = this.taskIdsBySource.get(previous.sourceId);
+      priorIds?.delete(task.id);
+      if (priorIds?.size === 0) this.taskIdsBySource.delete(previous.sourceId);
+    }
+    this.tasks.set(task.id, task);
+    const ids = this.taskIdsBySource.get(task.sourceId) ?? new Set<string>();
+    ids.add(task.id);
+    this.taskIdsBySource.set(task.sourceId, ids);
+  }
+  private bySource(sourceId: string) {
+    return Array.from(this.taskIdsBySource.get(sourceId) ?? [], id => this.get(id)).sort((a, b) => b.createdAt - a.createdAt);
   }
   findDispatch(id: string) {
     const task = this.tasks.get(id);
@@ -173,7 +208,7 @@ export class CollaborationTasks {
     if (all.length >= 8) throw new Error("Task notification limit reached (8)");
     if (all.some(n => n.state === "pending" || n.state === "uncertain")) throw new Error("A notification is still pending; inspect its receipt");
     if (all.some(n => notice.createdAt - n.createdAt < 60000)) throw new Error("Wait 60 seconds before a different notification");
-    const recent = this.list().filter(t => t.sourceId === task.sourceId).flatMap(t => t.signals ?? []).filter(n => notice.createdAt - n.createdAt < 60000);
+    const recent = this.bySource(task.sourceId).flatMap(t => t.signals ?? []).filter(n => notice.createdAt - n.createdAt < 60000);
     if (recent.length >= 6) throw new Error("Coordinator notification limit reached (6 per minute)");
     const next = {...task, signals:[...all, notice], revision:(task.revision ?? 0)+1, updatedAt:Date.now()};
     this.save(next); Object.assign(task,next);
@@ -190,7 +225,9 @@ export class CollaborationTasks {
   start(id: string) {
     const task = this.get(id);
     if (taskTerminal(task.state)) return;
-    task.state = "running"; task.revision = (task.revision ?? 0) + 1; task.updatedAt = Date.now(); this.active.set(task.recipientId, id);
+    task.state = "running"; task.revision = (task.revision ?? 0) + 1; task.updatedAt = Date.now();
+    task.startedAt ??= task.updatedAt;
+    this.active.set(task.recipientId, id);
     try { this.save(task); } catch (e) { console.error("[collaboration] receipt save failed", e); }
     this.notify();
   }
@@ -198,11 +235,12 @@ export class CollaborationTasks {
     const task = this.get(id);
     if (taskTerminal(task.state)) return;
     task.state = state; task.revision = (task.revision ?? 0) + 1; task.error = error; task.updatedAt = Date.now();
+    if (taskTerminal(state)) task.finishedAt = task.updatedAt;
     if (this.active.get(task.recipientId) === id) this.active.delete(task.recipientId);
     this.chunks.delete(id);
     for (const update of task.supplements ?? []) if (update.state === "pending" || update.state === "uncertain") update.state = "dropped";
     // A diagnostics write failure must not interrupt the user's agent output.
-    try { this.save(task); } catch (e) { console.error("[collaboration] receipt save failed", e); }
+    try { this.saveTransition(task); } catch (e) { console.error("[collaboration] receipt save failed", e); }
     this.notify();
   }
   stopSession(id: string) {
@@ -284,7 +322,8 @@ export class CollaborationTasks {
     const t = this.get(id);
     return { id, sourceId: t.sourceId, recipientId: t.recipientId, state: t.state,
       terminal: taskTerminal(t.state), revision: t.revision ?? 0, updatedAt: t.updatedAt,
-      deliverySubmitted: !!t.delivery, totalChars: t.text.length };
+      ...(this.unsavedTerminal.has(id) ? { receiptPersisted: false as const } : {}),
+      deliverySubmitted: !!t.delivery, totalChars: t.text.length, timing: taskTiming(t) };
   }
   /** Wait for any unseen terminal result; no model wakeups for streamed progress. */
   async waitMany(targets: TaskWatch[], ms = 120000, signal?: AbortSignal,
@@ -313,8 +352,8 @@ export class CollaborationTasks {
       // A coordinator may be waiting for a different member when an urgent
       // notification arrives. Release that wait too, without exposing content
       // or acknowledging results outside the requested cursor set.
-      const attention = attentionFor === undefined ? [] : this.list().flatMap(task =>
-        task.sourceId === attentionFor && canAttend(task.id) ? (task.signals ?? [])
+      const attention = attentionFor === undefined ? [] : this.bySource(attentionFor).flatMap(task =>
+        task.signals?.some(n => n.mode === "steer" && n.state === "pending") && canAttend(task.id) ? task.signals
           .filter(n => n.mode === "steer" && n.state === "pending")
           .map(n => ({taskId:task.id, requestKey:n.requestKey, state:n.state, mode:n.mode})) : []).slice(0,16);
       return { statuses, changed, attention, settled: statuses.every(s => s.terminal) };
@@ -380,7 +419,7 @@ export class CollaborationTasks {
     // Offsets returned below never split an emoji; reject invalid caller offsets.
     if (offset > t.text.length || (offset > 0 && /[\uDC00-\uDFFF]/.test(t.text[offset] ?? "") && /[\uD800-\uDBFF]/.test(t.text[offset - 1]!))) throw new Error("Invalid result offset");
     const text = unicodeSlice(t.text, offset, offset + limit), nextOffset = offset + text.length;
-    return { id: t.id, sourceId: t.sourceId, recipientId: t.recipientId, state: t.state, terminal: taskTerminal(t.state), createdAt: t.createdAt, updatedAt: t.updatedAt, error: t.error, text, nextOffset, hasMore: nextOffset < t.text.length, totalChars: t.text.length };
+    return { id: t.id, sourceId: t.sourceId, recipientId: t.recipientId, state: t.state, terminal: taskTerminal(t.state), createdAt: t.createdAt, updatedAt: t.updatedAt, timing: taskTiming(t), error: t.error, text, nextOffset, hasMore: nextOffset < t.text.length, totalChars: t.text.length };
   }
   async wait(id: string, ms: number, signal?: AbortSignal) {
     if (!Number.isInteger(ms) || ms < 0 || ms > 30000) throw new Error("waitMs must be 0–30000");

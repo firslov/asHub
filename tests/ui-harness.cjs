@@ -37,8 +37,8 @@ function ui() {
   './actions.js':{createUserBox:(q,images)=>{boxes.push({q,images});return new El()}},
   './autocomplete.js':{attachAutocomplete:ac},'./at-mention.js':{attachAtMentionAutocomplete:ac},
   './panel-manager.js':{closeOtherPanels(){},registerPanel(){}},
-  './session-manager.js':{activeSession:active},'./toast.js':{toast:(...a)=>toasts.push(a)},'./i18n.js':{t:s=>s},
-  '../vendor/signals-core.js':{signal,computed:f=>({peek:f,get value(){return f();}}),effect:f=>{effects.push(f);f();}},
+  './session-manager.js':{activeSession:active},'./toast.js':{toast:(...a)=>toasts.push(a)},'./i18n.js':{t:s=>s,scanI18n(){}},
+  '../vendor/signals-core.js':{signal,computed:f=>({peek:f,get value(){return f();}}),effect:f=>{effects.push(f);f();},untracked:f=>f()},
  };
  const e=env({modules,globals:{AsHubComposerMedia:{mount:()=>({refresh:async()=>{},cancel(){},dispose(){}})},...featureState,agentInfo,_renderedProvider:'',document:doc,window:win,requestAnimationFrame:f=>f(),Event:class{constructor(type){this.type=type;}},fetch:async(url,opts)=>{calls.push({url,opts});return {ok:true,json:async()=>({id:'image-id'})}},location:{pathname:'/',origin:'http://localhost'},localStorage:{getItem:()=>null},sessionStorage:{getItem:()=>null},customElements:{whenDefined:()=>new Promise(()=>{})},history:{pushState(){},replaceState(){}},queueMicrotask:queueMicrotask}});
  const composer=()=>e.load('web/js/composer.js','export const audit={doSubmit,updateSendBtn,setImages:v=>{attachedImages=v;imageDrafts.set(currentSessionId(),v)},getImages:()=>attachedImages};').audit;

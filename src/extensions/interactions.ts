@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { readBodyWithSignal } from '../transport/body-reader.js';
 import { ExtensionMessages, type MessageGrant } from '../services/extension-messages.js';
 import { PluginBackground, singleConversationBackgroundPreview, type BackgroundGrantInput, type BackgroundModelChange } from './background.js';
-export interface ResourceRequestContext { readonly locale: 'zh' | 'en' }
+export interface ResourceRequestContext { readonly locale: 'zh' | 'en'; readonly projectId?: string }
 export interface ResourcePlan {
     preview?: {
         title: string;
@@ -25,6 +25,7 @@ export interface ResourcePlan {
 }
 export interface PluginResource {
     remote?: { conversationId(): string | null; actions: string[] };
+    projectScoped?: true;
     view(context?: ResourceRequestContext): unknown | Promise<unknown>;
     onReveal?(): void;
     prepare(action: string, values: Record<string, unknown>, context?: ResourceRequestContext): ResourcePlan | Promise<ResourcePlan>;
@@ -93,9 +94,13 @@ export class PluginInteractions {
             const entry = this.entries.get(key);
             if (!entry)
                 throw Error('Plugin resource unavailable');
-            const remoteSession = new URL(req.url ?? '/', 'http://localhost').searchParams.get('remoteSession');
-            const context = remoteSession === null ? 'desktop' : 'remote:' + remoteSession;
-            const requestContext: ResourceRequestContext = Object.freeze({ locale: req.headers['x-ashub-locale'] === 'en' ? 'en' : 'zh' });
+            const params = new URL(req.url ?? '/', 'http://localhost').searchParams;
+            const remoteSession = params.get('remoteSession');
+            const projectId = entry.resource.projectScoped === true ? params.get('projectId') : null;
+            if (projectId !== null && (remoteSession !== null || !/^[a-zA-Z0-9-]{1,100}$/.test(projectId)))
+                throw Error('Invalid project resource scope');
+            const context = remoteSession !== null ? 'remote:' + remoteSession : projectId !== null ? 'project:' + projectId : 'desktop';
+            const requestContext: ResourceRequestContext = Object.freeze({ locale: req.headers['x-ashub-locale'] === 'en' ? 'en' : 'zh', ...(projectId !== null ? { projectId } : {}) });
             const guard = () => { if(remoteSession !== null && (!remoteSession || entry.resource.remote?.conversationId() !== remoteSession)) throw Error('Remote resource outside authorized conversation'); this.signal.throwIfAborted(); entry.signal.throwIfAborted(); this.requireActive(entry.pluginId); if (this.entries.get(key) !== entry)
                 throw Error('Plugin resource changed'); };
             guard();

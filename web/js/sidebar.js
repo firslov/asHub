@@ -21,6 +21,131 @@ const sessionCwdMeta = document.getElementById("session-cwd-meta");
 const createButton = document.getElementById("sidebar-create");
 const createLabels = { sessions: "new.session", projects: "projects.new", terminals: "new.terminal" };
 
+let sidebarActionDialog;
+let pendingConfirmation = null;
+let pinPending = null;
+
+const restoreActionFocus = (opener, fallback = null) => {
+  const focused = document.activeElement;
+  if (focused && focused !== document.body && focused !== opener) return;
+  for (const target of [opener, fallback]) {
+    if (!target?.isConnected || target.closest("[hidden], [inert]") || !target.getClientRects().length) continue;
+    target.focus({ preventScroll: true });
+    if (document.activeElement === target) break;
+  }
+};
+
+const preventRepeatedActivation = (ev) => {
+  if (ev.repeat && (ev.key === "Enter" || ev.key === " ")) ev.preventDefault();
+};
+
+const sidebarActionBusy = () => pendingConfirmation !== null || pinPending !== null;
+
+const confirmSidebarAction = (opener, list, id, action, question, run) => {
+  if (sidebarActionBusy()) return;
+  if (!sidebarActionDialog) {
+    const dialog = document.createElement("dialog");
+    dialog.className = "sidebar-action-dialog project-dialog";
+    dialog.setAttribute("aria-labelledby", "sidebar-action-title");
+    dialog.innerHTML = `<div class="project-form">
+      <h2 id="sidebar-action-title"></h2>
+      <div class="project-footer">
+        <span role="status"></span>
+        <button type="button" class="p-btn" autofocus></button>
+        <button type="button" class="p-btn-danger"></button>
+      </div>
+    </div>`;
+    const title = dialog.querySelector("h2");
+    const status = dialog.querySelector('[role="status"]');
+    const [cancel, confirm] = dialog.querySelectorAll("button");
+    let running = false;
+    const finish = (preferredFocus = null) => {
+      const action = pendingConfirmation;
+      dialog.close();
+      pendingConfirmation = null;
+      const replacement = !action.opener.isConnected && action.list
+        .querySelector(`li[data-session-id="${CSS.escape(action.id)}"]`)
+        ?.querySelector(`.${action.opener.classList[0]}`);
+      restoreActionFocus(replacement || action.opener, preferredFocus || document.getElementById("sidebar-view-select"));
+    };
+    const dismiss = () => { if (pendingConfirmation && !running) finish(); };
+    cancel.addEventListener("click", dismiss);
+    dialog.addEventListener("keydown", (ev) => {
+      ev.stopPropagation();
+      preventRepeatedActivation(ev);
+    });
+    // Consume Escape until release, even if a pending action finishes while
+    // the key is held. A new press outside the dialog works as usual.
+    let ownsEscape = false;
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Escape") return;
+      if (!ev.repeat || dialog.open) ownsEscape = dialog.open;
+      if (!ownsEscape) return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+    }, true);
+    document.addEventListener("keyup", (ev) => {
+      if (ev.key !== "Escape" || !ownsEscape) return;
+      ownsEscape = false;
+      ev.stopImmediatePropagation();
+      dismiss();
+    }, true);
+    dialog.addEventListener("cancel", (ev) => {
+      ev.preventDefault();
+      dismiss();
+    });
+    confirm.addEventListener("click", async () => {
+      if (!pendingConfirmation || running) return;
+      running = true;
+      for (const button of [cancel, confirm]) button.setAttribute("aria-disabled", "true");
+      status.textContent = t("loading");
+      let preferredFocus;
+      try {
+        preferredFocus = await pendingConfirmation.run();
+      } catch (err) {
+        toast(String(err?.message || t("error")), { type: "error" });
+      } finally {
+        running = false;
+        for (const button of [cancel, confirm]) button.removeAttribute("aria-disabled");
+        status.textContent = "";
+        finish(preferredFocus);
+      }
+    });
+    document.body.appendChild(dialog);
+    sidebarActionDialog = { dialog, title, cancel, confirm };
+  }
+  const ui = sidebarActionDialog;
+  ui.title.textContent = question;
+  ui.cancel.textContent = t("cancel");
+  ui.confirm.textContent = action;
+  pendingConfirmation = { opener, list, id, run };
+  ui.dialog.showModal();
+  ui.cancel.focus();
+};
+
+const sidebarActionTitle = (session) => {
+  const title = getSession(session.instanceId)?.title ?? session.title;
+  return title && title !== session.instanceId ? title : t("untitled");
+};
+
+const bindSidebarConfirmation = (button, list, session, label, message, run) => {
+  button.setAttribute("aria-haspopup", "dialog");
+  button.addEventListener("keydown", preventRepeatedActivation);
+  button.addEventListener("click", (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    confirmSidebarAction(button, list, session.instanceId, t(label), t(message, { title: sidebarActionTitle(session) }), run);
+  });
+};
+
+const syncPinButton = (button, id, isPinned) => {
+  const pending = pinPending === id;
+  button.classList.toggle("pinned", isPinned);
+  button.title = pending ? `${t(isPinned ? "unpin" : "pin")} — ${t("loading")}` : t(isPinned ? "unpin" : "pin");
+  button.setAttribute("aria-busy", String(pending));
+  button.setAttribute("aria-disabled", String(pending));
+};
+
 export const setSessionTopic = (title) => { headerTopic.value = title ?? ""; };
 export const setSessionCwd = (cwd) => { headerCwd.value = cwd ?? ""; };
 
@@ -302,27 +427,9 @@ const renderSessionItem = (s, isPinned = false) => {
   close.className = "session-close";
   close.title = t("close.session");
   close.textContent = "×";
-  close.addEventListener("click", async (ev) => {
-    ev.preventDefault();
-    ev.stopPropagation();
-    // Two-click confirmation — avoids native confirm() which steals
-    // OS focus on Windows and never returns it to the renderer.
-    if (!close.classList.contains("confirming")) {
-      close.classList.add("confirming");
-      close.textContent = "?";
-      close.title = t("close.session.confirm", { title: (getSession(s.instanceId)?.title ?? s.title) || t("untitled") });
-      setTimeout(() => {
-        close.classList.remove("confirming");
-        close.textContent = "×";
-        close.title = t("close.session");
-      }, 2500);
-      return;
-    }
-    close.classList.remove("confirming");
-    try {
-      const response = await fetch(`/${s.instanceId}/`, { method: "DELETE" });
-      if (!response.ok) throw new Error(await response.text());
-    } catch (err) { toast(String(err?.message ?? err), { type: "error" }); return; }
+  bindSidebarConfirmation(close, sessionList, s, "close", "close.session.confirm", async () => {
+    const response = await fetch(`/${s.instanceId}/`, { method: "DELETE" });
+    if (!response.ok) throw new Error(await response.text() || `HTTP ${response.status}`);
     if (openTabs.peek().includes(s.instanceId)) closeTab(s.instanceId);
     const closingActive = s.instanceId === activeSessionId.peek();
     if (closingActive && spaEnabled()) {
@@ -344,9 +451,8 @@ const renderSessionItem = (s, isPinned = false) => {
         // deleted session matches.
         sessions.get(s.instanceId)?.remove();
         switchTo(nextId);
-        renderSessions().then(() => {
-          document.getElementById("query")?.focus();
-        });
+        await renderSessions();
+        return document.getElementById("query");
       } else {
         window.location.href = "/";
       }
@@ -354,7 +460,7 @@ const renderSessionItem = (s, isPinned = false) => {
       window.location.href = "/";
     } else {
       sessions.get(s.instanceId)?.remove();
-      renderSessions();
+      await renderSessions();
     }
   });
 
@@ -363,29 +469,13 @@ const renderSessionItem = (s, isPinned = false) => {
   archiveBtn.className = "session-archive-btn";
   archiveBtn.title = t("archive");
   archiveBtn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="10" y1="12" x2="14" y2="12"/></svg>`;
-  archiveBtn.addEventListener("click", async (ev) => {
-    ev.preventDefault();
-    ev.stopPropagation();
-    if (!archiveBtn.classList.contains("confirming")) {
-      archiveBtn.classList.add("confirming");
-      archiveBtn.innerHTML = "?";
-      archiveBtn.title = t("archive.confirm", { title: (getSession(s.instanceId)?.title ?? s.title) || t("untitled") });
-      setTimeout(() => {
-        archiveBtn.classList.remove("confirming");
-        archiveBtn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="10" y1="12" x2="14" y2="12"/></svg>`;
-        archiveBtn.title = t("archive");
-      }, 2500);
-      return;
-    }
-    archiveBtn.classList.remove("confirming");
-    try {
-      const response = await fetch("/api/sessions/archive", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: s.instanceId }),
-      });
-      if (!response.ok) throw new Error(await response.text());
-    } catch (err) { toast(String(err?.message ?? err), { type: "error" }); return; }
+  bindSidebarConfirmation(archiveBtn, sessionList, s, "archive", "archive.confirm", async () => {
+    const response = await fetch("/api/sessions/archive", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: s.instanceId }),
+    });
+    if (!response.ok) throw new Error(await response.text() || `HTTP ${response.status}`);
 
     // Capture before remove() since unregisterSession clears activeSessionId.
     const wasActive = s.instanceId === activeSessionId.peek();
@@ -412,28 +502,39 @@ const renderSessionItem = (s, isPinned = false) => {
         window.location.href = "/";
       }
     }
-    renderSessions();
+    await renderSessions();
   });
 
   // Pin button — keeps session at top of list.
   const pinBtn = document.createElement("button");
   pinBtn.className = "session-pin-btn";
-  pinBtn.title = t("pin");
   pinBtn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/></svg>`;
+  pinBtn.addEventListener("keydown", preventRepeatedActivation);
   pinBtn.addEventListener("click", async (ev) => {
     ev.preventDefault();
     ev.stopPropagation();
+    if (sidebarActionBusy()) return;
+    const id = s.instanceId;
+    const wasPinned = pinnedIds.peek().has(id);
+    const hadFocus = document.activeElement === pinBtn;
+    pinPending = id;
+    syncPinButton(pinBtn, id, wasPinned);
     try {
-      const res = await fetch(`/${s.instanceId}/pin`, { method: "POST" });
-      if (res.ok) renderSessions(true);
-    } catch {}
+      const response = await fetch(`/${id}/pin`, { method: "POST" });
+      if (!response.ok) throw new Error();
+      const result = await response.json();
+      if (result.pinned === wasPinned || typeof result.pinned !== "boolean") throw new Error();
+      await renderSessions(true);
+    } catch {
+      toast(`${t(wasPinned ? "unpin" : "pin")} — ${t("error")}`, { type: "error" });
+    } finally {
+      pinPending = null;
+      const current = sessionList.querySelector(`li[data-session-id="${CSS.escape(id)}"] .session-pin-btn`);
+      if (current) syncPinButton(current, id, pinnedIds.peek().has(id));
+      if (hadFocus) restoreActionFocus(current || pinBtn);
+    }
   });
-  
-  // Set initial pinned state
-  if (isPinned) {
-    pinBtn.classList.add("pinned");
-    pinBtn.title = t("unpin");
-  }
+  syncPinButton(pinBtn, s.instanceId, isPinned);
 
   // Change directory button
   const cwdBtn = document.createElement("button");
@@ -504,12 +605,8 @@ const renderSessionItem = (s, isPinned = false) => {
     if (s.kind === "antigravity") networkButton?.remove();
     else if (networkButton) updateNetworkButton(networkButton);
     else li.querySelector(".session-actions")?.insertBefore(createNetworkButton(s.instanceId), li.querySelector(".session-close"));
-    // Sync pin button state (only updated in renderSessionItem for new DOM)
     const pinBtn = li.querySelector(".session-pin-btn");
-    if (pinBtn) {
-      if (isPinned) { pinBtn.classList.add("pinned"); pinBtn.title = t("unpin"); }
-      else { pinBtn.classList.remove("pinned"); pinBtn.title = t("pin"); }
-    }
+    if (pinBtn) syncPinButton(pinBtn, s.instanceId, isPinned);
   };
 
 // Fetch the pinned set and update the store signal only when it actually
@@ -802,27 +899,9 @@ const renderTerminals = () => {
     close.className = "terminal-close side-btn";
     close.title = t("close.session");
     close.textContent = "×";
-    close.addEventListener("click", async (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      // Two-click confirmation — avoids native confirm() which steals
-      // OS focus on Windows and never returns it to the renderer.
-      if (!close.classList.contains("confirming")) {
-        close.classList.add("confirming");
-        close.textContent = "?";
-        close.title = t("close.session.confirm", { title: titleText });
-        setTimeout(() => {
-          close.classList.remove("confirming");
-          close.textContent = "×";
-          close.title = t("close.session");
-        }, 2500);
-        return;
-      }
-      close.classList.remove("confirming");
-      try {
-        const response = await fetch(`/${s.instanceId}/`, { method: "DELETE" });
-        if (!response.ok) throw new Error(await response.text() || `HTTP ${response.status}`);
-      } catch (err) { toast(String(err?.message ?? err), { type: "error" }); return; }
+    bindSidebarConfirmation(close, terminalList, s, "close", "close.session.confirm", async () => {
+      const response = await fetch(`/${s.instanceId}/`, { method: "DELETE" });
+      if (!response.ok) throw new Error(await response.text() || `HTTP ${response.status}`);
       // The server already closed the terminal; don't issue another DELETE.
       if (openTabs.peek().includes(s.instanceId)) await closeTab(s.instanceId, { backendClosed: true });
       // renderTerminals reads the store, which still holds the deleted

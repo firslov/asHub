@@ -261,6 +261,13 @@ app.whenReady().then(async () => {
     await wait(`!document.getElementById('plugin-config-builtin:provider:openai').querySelector('.plugin-config-save').disabled`);
     assert.equal(configs.get('providers.openai').config.defaultModel, 'fixture');
     await js(`document.getElementById('plugin-config-builtin:provider:openai').closest('.plugin-item').querySelector('.plugin-configure').click()`);
+    plugins.push({ id: 'builtin:integration:fixture-failure', name: 'Fixture integration', builtin: true,
+      optional: true, enabled: true, description: 'plugins.descProvider', compatibilityError: 'plugins.integrationStartupError' });
+    await js(`document.getElementById('plugins-refresh').click()`);
+    const failureToggle = `document.getElementById('plugin-toggle-builtin:integration:fixture-failure')`;
+    await wait(`!!${failureToggle}`);
+    assert.match(await js(`${failureToggle}.closest('.plugin-item').querySelector('.plugin-status').textContent`), /初始化失败|failed to initialize/);
+    assert.equal(await js(`${failureToggle}.disabled`), false, 'a failed optional integration can still be toggled off');
     for (const width of [1180, 390]) {
       win.setContentSize(width, 900);
       await js(`document.querySelectorAll('.plugin-details').forEach(d => d.open=true)`);

@@ -8,7 +8,7 @@
 /* Shift the terminal left while the drawer is open so content stays visible
    (was .app:has(.config-overlay.open) in live.css). */
 .app:has(#config-overlay:not([hidden])) .live-wrap .terminal {
-  margin-right: calc(var(--space-3) + var(--drawer-w));
+  margin-right: calc(var(--drawer-gutter) + var(--drawer-reserve));
 }
 
 

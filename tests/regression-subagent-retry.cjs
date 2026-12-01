@@ -171,6 +171,45 @@ test('persistent transient errors respect the child engine request limit', async
   assert.equal(requests, 4);
 });
 
+test('the real SDK uses one HTTP attempt per kernel attempt and respects the server retry veto', async t => {
+  const { createServer } = require('node:http');
+  const { once } = require('node:events');
+  const { LlmClient } = await import('agent-sh');
+  let hits = 0;
+  let responseHeaders = { 'retry-after-ms': '1' };
+  const server = createServer((req, res) => {
+    req.resume(); hits++;
+    res.writeHead(503, { 'Content-Type': 'application/json', ...responseHeaders });
+    res.end(JSON.stringify({ error: { message: 'fixture unavailable' } }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  const llmClient = new LlmClient({ apiKey: 'fixture-key', model: 'fixture', baseURL: `http://127.0.0.1:${server.address().port}/v1` });
+  const fork = llmClient.fork.bind(llmClient);
+  let streamCalls = 0;
+  llmClient.fork = options => {
+    const child = fork(options), stream = child.stream.bind(child);
+    child.stream = args => { streamCalls++; return stream(args); };
+    return child;
+  };
+  const run = () => runChild(undefined, { llmClient, signal: AbortSignal.timeout(5000) });
+  await assert.rejects(run(), /fixture unavailable/);
+  assert.deepEqual({ streamCalls, hits }, { streamCalls: 4, hits: 4 });
+  responseHeaders = { 'x-should-retry': 'false', 'retry-after': '0' };
+  await assert.rejects(run(), /fixture unavailable/);
+  assert.deepEqual({ streamCalls, hits }, { streamCalls: 5, hits: 5 });
+});
+
+test('the child engine closes a stream it cannot decode even without external cancellation', async () => {
+  let closed = 0;
+  await assert.rejects(runChild(async function* () {
+    try { yield { choices: null }; yield response({ content: 'not consumed' }, 'stop'); }
+    finally { closed++; }
+  }), /Cannot read properties of null/);
+  assert.equal(closed, 1);
+});
+
 test('the child engine can accept an empty terminal reply without opening a fresh retry budget', async () => {
   let requests = 0;
   assert.equal(await runChild(async function* () {

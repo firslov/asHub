@@ -444,8 +444,11 @@ try {
           modelReply = () => ({ content: 'CANCELLATION_STATUS_READ' });
           await within(bridge.submit('Read the background state'));
           const context = JSON.stringify(requests.at(-1).messages);
-          assert(context.includes('Cancelled: \\"Cancellation fixture background\\"'));
+          const id = done[0].subagentId;
+          assert(context.includes(`${id}: cancelled`));
           assert(!context.includes('UNFINISHED_CHILD_TEXT'));
+          const retained = JSON.parse(await within(bridge.core.handlers.call('subagent:resume', { id })));
+          assert.deepEqual(retained, { id, status: 'cancelled', result: '', resumable: false });
         }
       } finally {
         modelReply = () => ({ content: 'KERNEL_REPLY_OK' });
@@ -645,7 +648,8 @@ try {
       assert.match(continued, /NEW_WRITE_DENIED/);
       assert.equal(requests.length - before, 2);
       assertEvidence(requests[before]);
-      assert.equal(requests[before].messages.at(-1).content, followUp);
+      assert.equal(requests[before].messages.at(-1).role, 'user');
+      assert.equal(requests[before].messages.at(-1).content.split('\n\n')[0], followUp);
       assert.match(toolResult(requests.at(-1), 'denied-receipt'), /Permission denied/);
       const continuedId = resultId(continued);
 
@@ -692,7 +696,7 @@ try {
     const checking = 'Check the checkpoint without granting either continuation approval';
     const targets = new Map([starting, retrying, stopping, checking].map((task, index) => [task, path.join(dir, `parallel-receipt-${index}.txt`)]));
     const toolIds = new Map([...targets.keys()].map((task, index) => [task, `parallel-call-${index}`]));
-    const taskOf = data => data.messages.findLast(message => message.role === 'user')?.content;
+    const taskOf = data => data.messages.findLast(message => message.role === 'user')?.content.split('\n\n')[0];
     const output = (data, task) => data.messages.find(message => message.role === 'tool' && message.tool_call_id === toolIds.get(task))?.content;
     let waitingApproval;
     const approvalReached = new Promise(resolve => { waitingApproval = resolve; });

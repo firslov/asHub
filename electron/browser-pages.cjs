@@ -81,13 +81,28 @@ function createBrowserPages({
   const activations = new Map();
   const pages = new Map(),
     mounted = new Map(),
+    layouts = new Map(),
     configured = new WeakSet();
-  const detach = (win) => {
+  function unmount(win) {
     const page = mounted.get(win);
     if (!page) return;
     mounted.delete(win);
     if (!win.isDestroyed()) win.contentView.removeChildView(page.view);
-  };
+    return page;
+  }
+  function restore(page) {
+    if (!page || pages.get(page.id) !== page) return;
+    for (const [win, layout] of layouts) {
+      if (layout.page === page && !win.isDestroyed() && win.isVisible() && !mounted.has(win)) {
+        attach(win, page, layout.box);
+        return;
+      }
+    }
+  }
+  function detach(win) {
+    layouts.delete(win);
+    restore(unmount(win));
+  }
   const status = (id) => {
     const p = pages.get(id);
     if (!p) return null;
@@ -102,7 +117,8 @@ function createBrowserPages({
     p.revision++;
     p.refs.clear();
     p.daily.clear();
-    for (const [win, page] of mounted) if (page === p) detach(win);
+    for (const [win, layout] of layouts) if (layout.page === p) layouts.delete(win);
+    for (const [win, page] of mounted) if (page === p) unmount(win);
     if (!p.contents.isDestroyed()) p.contents.close({ waitForBeforeUnload: false });
     notify(p.id);
   }
@@ -214,17 +230,6 @@ function createBrowserPages({
         if ((event.isMainFrame ?? isMainFrame) && !(event.isSameDocument ?? inPlace)) detach(win);
       });
     }
-    // A session can be present in more than one asHub window. Only one owns its native view.
-    for (const [other, page] of mounted)
-      if (other !== win && page === p) {
-        if (!win.isFocused() && other.isVisible()) return;
-        detach(other);
-      }
-    if (mounted.get(win) !== p) {
-      detach(win);
-      win.contentView.addChildView(p.view);
-      mounted.set(win, p);
-    }
     const zoom = win.webContents.getZoomFactor();
     const box = Object.fromEntries(
       ['x', 'y', 'width', 'height'].map((k) => [k, Math.round(bounds[k] * zoom)]),
@@ -232,6 +237,28 @@ function createBrowserPages({
     if (!Object.values(box).every(Number.isFinite) || box.width < 1 || box.height < 1) {
       detach(win);
       return;
+    }
+    // Remember valid layouts even when the window cannot take ownership yet.
+    // Withdrawing a layout is distinct from losing the shared native view.
+    layouts.set(win, { page: p, box });
+    const previous = mounted.get(win);
+    if (previous && previous !== p) unmount(win);
+    for (const [other, page] of mounted) {
+      if (other === win || page !== p) continue;
+      if (!win.isFocused() && other.isVisible()) {
+        restore(previous);
+        return;
+      }
+      unmount(other);
+      break;
+    }
+    attach(win, p, box);
+    if (previous !== p) restore(previous);
+  }
+  function attach(win, p, box) {
+    if (mounted.get(win) !== p) {
+      win.contentView.addChildView(p.view);
+      mounted.set(win, p);
     }
     p.view.setBounds(box);
     if (p.viewport === 'virtual') {
@@ -414,7 +441,7 @@ function createBrowserPages({
           };
           check();
           if (req.op === 'open' || req.op === 'observe')
-            return await snapshot(p, check, req.references !== false);
+            return await snapshot(p, check, active, req.references !== false);
           if (!['click', 'fill', 'write', 'upload', 'download'].includes(req.op)) throw Error('Unsupported browser operation.');
           if (req.op === 'download' && p.downloadNeedsReset)
             throw Error('The previous download may still produce additional files. Reopen this page with browser_open before another download; unsaved page edits will be lost.');
@@ -428,10 +455,10 @@ function createBrowserPages({
             throw Error('Field value exceeds the allowed length.');
           if (req.daily && req.op !== 'click') throw Error('Recurring grants are only supported for ordinary clicks.');
           if (req.op === 'upload' && p.uploads.length >= 32) throw Error('Close and reopen the page before uploading more files.');
-          const action = req.op === 'download' ? 'click' : req.op === 'write' ? (req.editor === true ? 'editor' : 'fill') : req.op;
+          const action = req.op === 'download' ? 'click' : req.op === 'write' && req.editor === true ? 'editor' : req.op;
           const daily = req.daily === true;
           let download;
-          const target = await resolveTarget(p, req.ref, check, daily);
+          const target = await resolveTarget(p, req.ref, check, active, daily);
           try {
             const info = await target.call(action, value, null);
             check();
@@ -538,7 +565,7 @@ function createBrowserPages({
             return { status: 'performed' };
           } finally {
             download?.cancel();
-            await target.release();
+            target.release();
           }
         } finally {
           if (pending === controller) pending = undefined;

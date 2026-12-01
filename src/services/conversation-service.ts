@@ -1,6 +1,10 @@
 import { notifyTaskSource } from "./conversation-signals.js";
 import { supplementTask } from "./conversation-updates.js";
 import { createHash, randomUUID } from "node:crypto";
+import path from "node:path";
+import { CONFIG_DIR } from "agent-sh/settings";
+import { currentPluginIdentity } from "../plugin-approvals.js";
+import { pluginCatalog } from "../plugins.js";
 import { CollaborationTasks, validDispatchKey, type CollaborationTask } from "../collaboration.js";
 import type { CollaborationTurn, ConversationAccess } from "../bridges/types.js";
 import { isProjectConversation } from "./project-service.js";
@@ -154,8 +158,8 @@ function conversationAccess(sourceId: string, runtime: ConversationRuntime,
           text: unicodeSlice(extractText(m.content), 0, 2000), truncated: extractText(m.content).length > 2000 })), total: messages.length };
       });
     },
-    async send(id, message, signal, requestKey) {
-      signal?.throwIfAborted();
+    async send(id, message, signal, requestKey, guard) {
+      signal?.throwIfAborted(); guard?.admit();
       if (typeof message !== "string" || !message.trim() || message.length > 8000) throw new Error("message must be 1–8000 characters");
       if (requestKey !== undefined && !validDispatchKey(requestKey)) throw new Error("Invalid dispatch key");
       const s = target(id);
@@ -195,6 +199,7 @@ function conversationAccess(sourceId: string, runtime: ConversationRuntime,
           if (target(id) !== s || source() !== from || group()?.id !== projectId) throw new Error("Conversation changed");
           reused = existing();
           if (reused) throw duplicate;
+          guard?.admit();
           validateWorkerGrant?.();
           // Check worker occupancy under the same lock, after exact retries
           // have recovered their receipt but before creating a new task.
@@ -220,6 +225,7 @@ function conversationAccess(sourceId: string, runtime: ConversationRuntime,
             signal: turnSignal,
             assertExternalSendAllowed() {
               validate();
+              guard?.externalSend();
               if (!validateWorkerGrant) throw new Error("Project worker authorization unavailable");
               validateWorkerGrant();
             },

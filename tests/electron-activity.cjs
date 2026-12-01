@@ -16,9 +16,9 @@ import * as activity from '/js/stream/activity.js';
 import * as thinking from '/js/stream/thinking.js';
 import * as groups from '/js/stream/tool-group.js';
 import * as replyApi from '/js/stream/reply.js';
-import {buildToolRow,renderSubagentCancellation} from '/js/stream/renderers.js';
+import {buildToolRow,renderDiffBlock,renderSubagentCancellation} from '/js/stream/renderers.js';
 import {lang} from '/js/i18n.js';
-window.fixture={activity,thinking,groups,replyApi,buildToolRow,renderSubagentCancellation,lang};
+window.fixture={activity,thinking,groups,replyApi,buildToolRow,renderDiffBlock,renderSubagentCancellation,lang};
 </script>`;
 app.whenReady().then(async()=>{
  server=http.createServer((req,res)=>{
@@ -124,17 +124,16 @@ app.whenReady().then(async()=>{
   assert(result.names.every(n=>n==='等待协作结果'),JSON.stringify(result));assert(result.formatted&&result.safe);assert(!result.preview.includes('**'));assert.equal(result.label,'正在等待协作结果');assert.equal(result.count,'3 次调用');assert(!result.overflow);
   await fs.promises.writeFile(`/tmp/ashub-activity-${theme}-${width}.png`,(await win.webContents.capturePage()).toPNG());
   const interaction=await run(`(()=>{
-   const {groups,buildToolRow,lang}=fixture;
+   const {lang}=fixture;
    const group=document.querySelector('.tool-group'),head=group.querySelector('.tool-group-head');
-   const initiallyCollapsed=group.classList.contains('collapsed');head.click();
    lang.value='en';document.dispatchEvent(new Event('langchange'));
    const names=[...group.querySelectorAll('.tool-label')].map(n=>n.textContent);
    const thought=document.querySelector('.thinking-block');thought.querySelector('.thinking-block-head').click();
-   return {initiallyCollapsed,expanded:!group.classList.contains('collapsed'),names,
+   return {inline:head.hidden&&!group.classList.contains('collapsed'),names,
     thoughtLabel:thought.querySelector('.thinking-label').textContent,
     overflow:document.documentElement.scrollWidth>innerWidth};
   })()`);
-  assert(interaction.initiallyCollapsed&&interaction.expanded&&!interaction.overflow);
+  assert(interaction.inline&&!interaction.overflow);
   assert(interaction.names.every(n=>n==='Wait for collaborators'));
   assert(!interaction.thoughtLabel.includes('Thinking'));
   const timestamp=await run(`(()=>{
@@ -166,7 +165,47 @@ app.whenReady().then(async()=>{
    return translations;
   })()`);
   assert.deepEqual(cancellation,[{text:'已取消',fits:true,failure:false,icon:'■'},{text:'Cancelled',fits:true,failure:false,icon:'■'}]);
-  console.log('PASS activity detail layout',theme,width,result);
+  const timeline=await run(`(()=>{
+   const {activity,groups,buildToolRow,renderDiffBlock,replyApi,lang}=fixture;lang.value='zh';
+   const stream=document.querySelector('.session-stream');stream.replaceChildren();
+   const session={id:'fixture',streamEl:stream,state:{replaying:true,currentTurn:3},thinking:{},toolGroup:{},reply:{text:''},scroll:{stickToBottom:true}};
+   activity.resetActivity(session);
+   let i=0;
+   const batch=(n,second)=>{
+    activity.activityEvent(session,'agent:processing-start');
+    for(let j=0;j<n;j++){
+     const id=++i,name=second&&j===n-1?'edit_file':j%3?'read_file':'grep';
+     const file='src/services/conversation-presentation-'+id+'.ts';
+     const row=buildToolRow({toolCallId:String(id),name,title:name,kind:name==='grep'?'search':name==='edit_file'?'write':'read',rawInput:{path:file}});
+     const failed=second&&j===n-2;
+     row.classList.add(failed?'err':'ok');
+     const mark=document.createElement('span');mark.className='tool-mark';mark.textContent=failed?'✗':'✓';row.append(mark);
+     groups.appendToGroup(session,row);groups.bumpToolCount(session);
+     if(name==='edit_file')row.parentNode.append(renderDiffBlock({added:1,removed:1,hunks:[{lines:[
+      {type:'removed',oldNo:42,text:'renderPhase();'},{type:'added',newNo:42,text:'renderWorkLog();'}]}]},file));
+    }
+    groups.closeToolGroup(session);
+    activity.beginActivityFrame(session,{ts:Date.UTC(2026,9,30,12,21,second?58:55)});
+    activity.activityEvent(session,'agent:processing-done');
+   };
+   batch(31,false);batch(17,true);
+   replyApi.appendReplyChunk(session,'已核对渲染逻辑，并修复了回复内重复的执行摘要。');replyApi.closeReply(session);
+   const box=stream.querySelector('.execution-activity'),head=box.querySelector('.execution-activity-head');
+   const show=box.querySelector('.execution-activity-more');const visible=()=>[...box.querySelectorAll('.activity-call')].filter(e=>!e.hidden);
+   const collapsed=box.querySelector('.execution-activity-body').hidden;
+   head.focus();head.click();
+   const preview=visible(),more=show.textContent;
+   show.click();const all=visible().length;show.click();
+   const overflow=document.documentElement.scrollWidth>innerWidth;
+   return {boxes:stream.querySelectorAll('.execution-activity').length,collapsed,count:head.querySelector('.execution-activity-count').textContent,
+    label:head.querySelector('.execution-activity-label').textContent,files:head.querySelector('.execution-activity-changes').textContent,
+    preview:preview.length,priority:preview.some(e=>e.querySelector('.diff-path'))&&preview.some(e=>e.querySelector('.tool-row.err')),
+    all,more,overflow,nested:[...box.querySelectorAll('.tool-group-head')].some(e=>!e.hidden)};
+  })()`);
+  assert.deepEqual(timeline,{boxes:1,collapsed:true,count:'48 次调用',label:'处理记录',files:'已更新 1 个文件',preview:5,priority:true,
+   all:48,more:'查看其余 43 次调用',overflow:false,nested:false});
+  await fs.promises.writeFile(path.join(process.env.ASHUB_ACTIVITY_OUTPUT||os.tmpdir(),`ashub-work-log-${theme}-${width}.png`),(await win.webContents.capturePage()).toPNG());
+  console.log('PASS activity detail layout and 31 + 17 call log',theme,width,result);
  }
 }).then(()=>finish(0),e=>{console.error(e);finish(1)});
 function finish(code){clearTimeout(watchdog);win?.destroy();server?.close();try{fs.rmSync(profile,{recursive:true,force:true})}catch{}app.exit(code);}

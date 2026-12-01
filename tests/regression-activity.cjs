@@ -71,15 +71,23 @@ async function runSwarmTool(x,items,entries){
   if(ts.isObjectLiteralExpression(n)&&n.properties.some(p=>p.name?.text==='name'&&p.initializer?.text==='agentswarm'))execute=n.properties.find(p=>p.name?.text==='execute');
   ts.forEachChild(n,walk);
  }walk(sf);assert(execute,'swarm tool missing');
- const agents=new Map(),events=[];let next=0;
+ const events=[];let next=0;
+ const presets={explore:{tools:[]}};
  Object.assign(x.e.context,x.e.load('src/unicode.ts'),{
-  core:{bus:{emit:(name,payload)=>events.push({name,payload})}},extCtx:{agent:{getTools:()=>[]}},
-  getSettings:()=>({}),getSubagentBudgetOverrides:()=>({}),resolveSubagentReasoningParams:()=>({}),
-  SUBAGENT_TYPES:{explore:{tools:[]}},SUBAGENT_TOOL_NAMES:new Set(),MAX_CONCURRENT_SUBAGENTS:4,
-  _swarmSeq:0,_runningSubagents:0,_subagents:agents,subagentControllers:new Set(),
-  launchSubagent:()=>{const id='sa'+next;agents.set(id,{...entries[next++],promise:Promise.resolve()});return id;},
+  core:{bus:{emit:(name,payload)=>events.push({name,payload})}},
+  // Only the explore preset is configured; the fixture has no model catalog.
+  resolvePreset:type=>({preset:presets[type],override:{},model:undefined}),
+  resolvePresetModel:model=>model,resolvePresetTools:preset=>preset.tools,
+  resolveSubagentReasoningParams:()=>({}),
+  SUBAGENT_TYPES:presets,SUBAGENT_TOOL_NAMES:new Set(),MAX_CONCURRENT_SUBAGENTS:4,
+  _swarmSeq:0,subagentControllers:new Set(),_subagents:new Map(),
+  SubagentBudget:class{check(){}snapshot(){return {requests:0};}},
+  subagentSlots:{acquire:async()=>()=>{}},
+  launchSubagent:()=>({id:'sa'+next,...entries[next++],promise:Promise.resolve()}),
  });
- const js=ts.transpileModule('({'+execute.getText(sf)+'}).execute',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
+ const helpers=sf.statements.filter(n=>ts.isFunctionDeclaration(n)&&['canResumeSubagent','subagentReport'].includes(n.name?.text));
+ const source=helpers.map(n=>n.getText(sf)).join('\n')+'\n({'+execute.getText(sf)+'}).execute';
+ const js=ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
  const result=await vm.runInContext(js,x.e.context)({prompt_template:'Review {{item}}',items});
  return {result,events};
 }
@@ -133,6 +141,38 @@ async function runSwarmTool(x,items,entries){
   x.groups.closeToolGroup(x.session);const next=x.node('thinking-block','next reasoning');next.dataset.activityDone='1';x.groups.append(x.session,next);row.classList.add('ok');x.finish();
   assert(x.session.streamEl.children.length===1&&box.querySelectorAll('.thinking-block').length===2);
   assert(!box.querySelector('.execution-activity-body').hidden&&box.dataset.state==='settled','completion changed manual disclosure');
+ });
+ for(const replaying of [false,true]) await check('One adjacent 31 + 17 call log with an inline preview (replay='+replaying+')',()=>{
+  const x=fixture(),s=x.session;s.state.replaying=replaying;s.state.currentTurn=4;
+  if(replaying)s._replayFrag=new Node();const root=s._replayFrag||s.streamEl;
+  const batch=n=>Array.from({length:n},()=>{const row=x.tool();row.classList.add('ok');return row;});
+  x.activity.activityEvent(s,'agent:processing-start');const first=batch(31);x.finish();
+  const head=root.querySelector('.execution-activity-head');head.click();
+  x.activity.activityEvent(s,'agent:processing-start');const second=batch(17);
+  const changed=second.at(-1),diff=x.node('diff-path','src/app.ts');changed.parentNode.append(diff);
+  const failed=second.at(-2);failed.classList.remove('ok');failed.classList.add('err');
+  x.finish();
+  const box=root.querySelector('.execution-activity');
+  assert(root.children.length===1&&box.querySelector('.execution-activity-count').textContent==='en:activity.steps48');
+  assert(box.querySelector('.execution-activity-changes').textContent==='en:activity.files1');
+  assert(box.querySelector('.execution-activity-head')===head&&!box.querySelector('.execution-activity-body').hidden);
+  assert(box.querySelectorAll('.tool-group-head').every(n=>n.hidden),'redundant nested disclosure');
+  const calls=box.querySelectorAll('.activity-call'),more=box.querySelector('.execution-activity-more');
+  assert(calls.length===48&&calls.filter(n=>!n.hidden).length===5);
+  assert(!changed.parentNode.hidden&&!failed.parentNode.hidden&&diff.parentNode===changed.parentNode);
+  assert(more.textContent==='en:activity.showMore43');more.click();
+  assert(calls.every(n=>!n.hidden)&&calls[0].querySelector('.tool-row')===first[0]&&calls.at(-1).querySelector('.tool-row')===changed);
+  more.click();assert(calls.filter(n=>!n.hidden).length===5);
+ });
+ await check('Adjacent work logs never merge distinct turns or merge across a stop or visible approval',()=>{
+  for(const boundary of ['query','stop','approval']){
+   const x=fixture(),s=x.session;s.state.currentTurn=1;
+   const a=x.tool();a.classList.add('ok');x.finish(boundary==='stop'?'agent:cancelled':'agent:processing-done');
+   if(boundary==='query')s.state.currentTurn++;
+   if(boundary==='approval')x.groups.append(s,x.node('permission-card','permission'));
+   x.activity.activityEvent(s,'agent:processing-start');const b=x.tool();b.classList.add('ok');x.finish();
+   assert(a.closest('.execution-activity')!==b.closest('.execution-activity'),'merged across '+boundary);
+  }
  });
  await check('Activity replies and plans stay outside the technical disclosure',()=>{
   const x=fixture(),row=x.tool();row.classList.add('ok');const reply=x.node('agent-reply','important answer');x.groups.append(x.session,reply);
@@ -258,7 +298,8 @@ async function runSwarmTool(x,items,entries){
   ['title containing success marker', ['Stage A → ✓ baseline','Stage B'], swarmHeader+'2 succeeded, 0 failed, 2 total.\n[1/2] Stage A → ✓ baseline → ~ Partial findings\n[2/2] Stage B → ✓ done',true],
   ['title containing partial marker', ['Stage A → ~ baseline','Stage B'], swarmHeader+'2 succeeded, 0 failed, 2 total.\n[1/2] Stage A → ~ baseline → ✓ done\n[2/2] Stage B → ✓ done',false],
   ['new explicit zero ignores identical quoted entry', ['a','b'], swarmHeader+'2 succeeded, 0 failed, 0 partial, 2 total.\n[1/2] a → ✓ quoted:\n[1/2] a → ~ old partial\n[2/2] b → ✓ done',false],
-  ['new explicit partial count', ['a','b'], swarmHeader+'2 succeeded, 0 failed, 1 partial, 2 total.\n[1/2] a → ~ findings\n[2/2] b → ✓ done',true],
+  ['legacy explicit partial count', ['a','b'], swarmHeader+'2 succeeded, 0 failed, 1 partial, 2 total.\n[1/2] a → ~ findings\n[2/2] b → ✓ done',true],
+  ['disjoint succeeded and partial counts', ['a','b'], swarmHeader+'1 succeeded, 0 failed, 1 partial, 2 total.\n[1/2] a → ~ [sa1] findings\n[2/2] b → ✓ [sa2] done',true],
  ])await check('Activity swarm status disambiguates '+name,()=>{
   const x=swarmFixture();x.rebuild(output,items);
   assert(x.box().dataset.attention==='false','technical warning leaked into summary');
@@ -285,10 +326,31 @@ async function runSwarmTool(x,items,entries){
   assert(!!x.session.streamEl.querySelector('.swarm-failed')===(done.failed>0));
   assert(x.box().dataset.attention==='false'&&x.session.streamEl.querySelector('.subagent-result').textContent===result.content);
  });
+ await check('Activity replays an all-partial swarm persisted as a tool error',async()=>{
+  const x=swarmFixture(),items=['a','b'];
+  const {result}=await runSwarmTool(x,items,[{result:'First findings',degraded:'budget'},{result:'Second findings',degraded:'iterations'}]);
+  assert(result.isError===true&&result.exitCode===1);
+  // Mirror the kernel's stored tool message, not the live bridge output.
+  const persisted='Error: '+result.content;
+  assert(persisted.split('\n')[0].endsWith('0 succeeded, 0 failed, 2 partial, 2 total.'));
+  x.rebuild(persisted,null);
+  const block=x.session.streamEl.querySelector('.subagent-swarm');
+  assert(block.querySelector('.swarm-degraded')?.textContent.endsWith('en:swarm.degraded2'),'partial count lost on replay');
+  assert(block.querySelector('.subagent-result').textContent===persisted&&x.box().dataset.attention==='false');
+ });
+ await check('Swarm error prefix does not relax header or counter validation',()=>{
+  const {readSwarmOutcome}=swarmFixture().e.load('web/js/stream/swarm-result.js');
+  for(const text of [
+   'Error: '+swarmHeader+'0 succeeded, 0 failed, 1 partial, 2 total.',
+   'Error: '+swarmHeader+'0 succeeded, 0 failed, 17 partial, 17 total.',
+   'Error: quoted report\n'+swarmHeader+'0 succeeded, 0 failed, 2 partial, 2 total.',
+   'Error: '+swarmHeader+'0 succeeded, 0 failed, 2 partial, 2 total. trailing text',
+  ])assert(readSwarmOutcome(text,null).degraded===null,'accepted an invalid swarm report');
+ });
  await check('Legacy swarm label matching preserves whitespace and surrogate-safe clipping',async()=>{
   const x=swarmFixture(),items=['x'.repeat(59)+'😀 → ✓ label','  b\n task  '];
   const {result}=await runSwarmTool(x,items,[{result:'Partial findings',degraded:'budget'},{result:'done'}]);
-  const legacy=result.content.replace(', 1 partial','');x.rebuild(legacy,items);
+  const legacy=result.content.replace('1 succeeded, 0 failed, 1 partial','2 succeeded, 0 failed');x.rebuild(legacy,items);
   assert(x.box().dataset.attention==='false'&&x.session.streamEl.querySelector('.swarm-degraded'));
   assert(x.session.streamEl.querySelector('.subagent-result').textContent===legacy);
  });

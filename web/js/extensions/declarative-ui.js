@@ -6,6 +6,7 @@ import { validateDeclarativeUI, fieldDefaultValue, panelKey } from './declarativ
 import { registerPanel, unregisterPanel } from '../panel-manager.js';
 import { t } from '../i18n.js';
 import { PluginConfigForm } from './plugin-config-form.js';
+import { projectProgressPanel } from './project-progress.js';
 
 const node = (tag, className, content) => {
   const element = document.createElement(tag); element.className = className;
@@ -18,7 +19,9 @@ const node = (tag, className, content) => {
 export function mountDeclarativeUI(feature, { menuHost, panelHost, input = document.getElementById('query'), drafts = new Map() }) {
   const ui = validateDeclarativeUI(feature.ui);
   const disposers = [];
+  const projectPanel = projectProgressPanel(feature);
   for (const definition of ui.panels) {
+    if (definition.id === projectPanel?.id) continue;
     const key = panelKey(feature.id, definition.id);
     const trigger = node('button', 'toolbar-btn extension-menu');
     // Use the same optical size and stroke as the toolbar, never a font glyph.

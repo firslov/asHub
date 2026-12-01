@@ -139,9 +139,13 @@
       <div class="session-tabs" id="session-tabs" role="tablist" hidden></div>
       <span class="bar-right">
         <span class="terminal-title" id="instance"></span>
-        <span class="live-dot"></span>
-        <span class="live-status" id="conn">connecting…</span>
-        <span class="version-label" id="version-label" title="checking for updates…"></span>
+        <span class="live-dot" aria-hidden="true"></span>
+        <span class="live-status" id="conn" role="status">connecting…</span>
+        <button class="connection-retry" id="connection-retry" type="button" aria-describedby="conn" hidden></button>
+        <span id="version-label">
+          <span class="version-label checking" id="version-current" title="checking for updates…"></span>
+          <button class="version-label has-update" id="version-update" type="button" hidden></button>
+        </span>
         <span class="spinner" id="spinner" hidden></span>
       </span>
     </header>
@@ -457,6 +461,7 @@
         </button>
       </div>
       <div class="p-body" id="sa-body">
+        <section id="sa-custom" aria-labelledby="sa-custom-title"></section>
         <div id="sa-types"></div>
       </div>
     </aside>

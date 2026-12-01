@@ -53,6 +53,63 @@
 .project-field { display:flex; flex-direction:column; gap:8px; font-size:var(--fs-sm); }
 .project-dialog .p-input { width:100%; box-sizing:border-box; flex-shrink:0; }
 .project-dialog .project-note { margin:0; }
+/* Secondary navigation in the project editor; save and delete stay in the footer. */
+.project-progress-button:not([hidden]) {
+  display:grid; grid-template-columns:30px minmax(0,1fr) 12px; align-items:center; gap:10px;
+  flex-shrink:0; min-height:52px; padding:7px 12px; text-align:start;
+  border:1px solid var(--border-light); border-radius:var(--radius-md); background:var(--bg2);
+  color:var(--text); font:inherit; cursor:pointer;
+  transition:background var(--dur-fast), border-color var(--dur-fast);
+}
+.project-progress-button:hover:not(:disabled) { background:var(--bg3); border-color:var(--border); }
+.project-progress-icon { display:grid; place-items:center; inline-size:30px; block-size:30px; border-radius:var(--radius-sm); background:var(--accent-soft); color:var(--accent-dim); }
+.project-progress-label { display:grid; gap:1px; min-width:0; line-height:1.45; overflow-wrap:anywhere; }
+.project-progress-label-title { font-size:var(--fs-sm); font-weight:600; }
+.project-progress-hint { color:var(--text-dim); font-size:var(--fs-xs); }
+.project-progress-arrow { justify-self:center; inline-size:6px; block-size:6px; border:solid currentColor; border-width:1px 1px 0 0; color:var(--text-dim); transform:rotate(45deg); }
+.project-progress-arrow:dir(rtl) { transform:rotate(-135deg); }
+
+.project-progress-dialog { width:min(560px, calc(100vw - 32px)); }
+.project-progress-dialog .project-form { gap:12px; }
+.project-progress-dialog .project-dialog-head { flex-shrink:0; }
+.project-progress-content { min-height:0; overflow:auto; padding:3px 4px 8px; container-type:inline-size; }
+.project-progress-content > .extension-resource { gap:14px; }
+.project-progress-content .extension-resource-note {
+  padding:10px 12px; background:var(--bg2); border:1px solid var(--border-light); border-radius:var(--radius-sm);
+}
+.project-progress-content .extension-resource-row {
+  display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:start; gap:8px 12px;
+  grid-template-areas:'title status' 'detail detail' 'conversation action';
+  padding-block:16px; border-color:var(--border-light);
+}
+.project-progress-content .extension-resource-row:first-child { padding-block-start:4px; }
+.project-progress-content .extension-resource-row:last-child { padding-block-end:3px; }
+.project-progress-content .extension-resource-row > .extension-resource-title { grid-area:title; margin:0; }
+.project-progress-content .extension-resource-row > .extension-resource-detail { grid-area:detail; }
+.project-progress-content .extension-resource-status {
+  grid-area:status; justify-self:end; margin:0; padding:3px 8px; border-radius:var(--radius-sm);
+  background:var(--bg2); color:var(--text-mid); font-size:var(--fs-xs); line-height:1.5;
+}
+.project-progress-content .extension-resource-row > .extension-resource-link {
+  grid-area:conversation; justify-self:start; align-self:center; display:inline-flex; align-items:center;
+  margin:4px 0 0; min-height:34px; overflow-wrap:anywhere; color:var(--text-dim);
+}
+.project-progress-content .extension-resource-row > .extension-resource-link:hover { color:var(--text); }
+.project-progress-content .extension-resource-row > .extension-resource-action {
+  grid-area:action; justify-self:end; margin-block-start:4px; min-height:34px; padding:5px 11px;
+  background:transparent; box-shadow:none; border-color:var(--border-mid); color:var(--text); font-size:var(--fs-sm);
+}
+.project-progress-content .extension-resource-row > .extension-resource-action:hover:not(:disabled) {
+  background:var(--accent-soft); border-color:var(--accent-border); color:var(--text);
+}
+.project-progress-content .extension-resource-confirm { justify-content:flex-end; }
+.project-progress-content .extension-resource-confirm > button { flex:0 0 auto; }
+@container (max-width:340px) {
+  .project-progress-content .extension-resource-row {
+    grid-template-areas:'title title' 'status status' 'detail detail' 'conversation action';
+  }
+  .project-progress-content .extension-resource-status { justify-self:start; }
+}
 .project-review-policy:not([hidden]) { display:grid; gap:6px; }
 .project-picker { overflow-y:auto; min-height:80px; max-height:300px; border-block:1px solid var(--border-light); padding:6px 0; }
 .project-option { display:flex; align-items:center; gap:12px; padding:10px 8px; border-radius:7px; cursor:pointer; font-size:var(--fs-sm); }

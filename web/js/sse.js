@@ -32,7 +32,7 @@ import {
   sawLiveSegment, startNewSegment, addReplyCopyBtn,
 } from "./stream/reply.js";
 import {
-  appendLiveOutputChunk, finalizeLiveOutput, resetCompletedTools,
+  appendLiveOutputChunk, finalizeLiveOutput,
   absorbAsToolBody, trackToolRow,
 } from "./stream/live-output.js";
 import { createUserBox } from "./actions.js";
@@ -179,18 +179,16 @@ effect(() => {
   }
 });
 
-// On agent response, refresh the active provider's balance.
-effect(() => {
-  const cs = globalConnState.value;
+const retryConnection = document.getElementById("connection-retry");
+
+/** @param {typeof globalConnState.value} cs */
+const renderConnectionStatus = (cs) => {
   if (conn) switch (cs) {
     case "connected":     conn.textContent = ""; break;
     case "connecting":    conn.textContent = t("connecting"); break;
     case "reconnecting":  conn.textContent = t("reconnecting"); break;
     case "failed":        conn.textContent = t("conn.failed"); break;
-    case "nosession":
-      conn.textContent = t("no.session");
-      hidePageLoader();
-      break;
+    case "nosession":     conn.textContent = t("no.session"); break;
   }
   if (dot) {
     dot.classList.toggle("stale", cs !== "connected");
@@ -200,11 +198,22 @@ effect(() => {
     dot.classList.toggle("reconnecting", cs === "connecting" || cs === "reconnecting");
     dot.classList.toggle("failed", cs === "failed");
   }
-  if (conn) conn.style.cursor = cs === "failed" ? "pointer" : "";
-});
+  if (retryConnection) {
+    if (cs !== "failed" && document.activeElement === retryConnection) {
+      document.getElementById("sidebar-toggle")?.focus({ preventScroll: true });
+    }
+    retryConnection.hidden = cs !== "failed";
+    if (cs === "failed") retryConnection.textContent = t("conn.retry");
+  }
+};
 
-// Click "failed" indicator to force reconnect
-if (dot) dot.parentElement?.addEventListener("click", () => {
+effect(() => {
+  const cs = globalConnState.value;
+  renderConnectionStatus(cs);
+  if (cs === "nosession") hidePageLoader();
+});
+document.addEventListener("langchange", () => renderConnectionStatus(globalConnState.peek()));
+retryConnection?.addEventListener("click", () => {
   if (globalConnState.peek() === "failed") forceReconnect();
 });
 
@@ -439,7 +448,6 @@ export const handlers = {
     closeReply(this);
     finalizeThinking(this);
     finalizeLiveOutput(this);
-    resetCompletedTools(this);
     startNewSegment(this);
     const queryText = p?.query ?? "";
     // Track last query here too (not just composer.js) so error-card
@@ -541,7 +549,6 @@ export const handlers = {
     sweepOrphanThinking(this);
     finalizeThinking(this);
     finalizeLiveOutput(this);
-    resetCompletedTools(this);
     startNewSegment(this);
     this._subagent = null;
     // Sa maps are NOT cleared at turn boundaries: async subagents outlive the
@@ -762,10 +769,12 @@ export const handlers = {
       return;
     }
     // Subagent tool — intercept BEFORE creating a tool-row.
-    const isSa = !!(p?.name && p.name in SUBAGENT_TOOL_NAMES);    if (isSa) {
+    const isCustomRun = p?.name === "subagent_custom" && p.rawInput?.action === "run";
+    if (isCustomRun || Object.hasOwn(SUBAGENT_TOOL_NAMES, p?.name ?? "")) {
       closeReply(this);
       closeToolGroup(this);
-      const type = SUBAGENT_TOOL_NAMES[p.name];
+      const pendingLabel = isCustomRun ? p.rawInput.role ?? p.rawInput.profile?.name : undefined;
+      const type = isCustomRun ? (typeof pendingLabel === "string" ? pendingLabel.slice(0, 60) : t("subagents")) : SUBAGENT_TOOL_NAMES[p.name];
       const taskText = (typeof p?.rawInput === "object" ? p.rawInput?.task : null) ?? p.name;
       const block = createSubagentBlock(this, type, taskText);
       // Remember the launch call id so agent:tool-completed can tell the
@@ -781,7 +790,6 @@ export const handlers = {
 
     closeReply(this);
     finalizeThinking(this);
-    finalizeLiveOutput(this);
     startNewSegment(this);
     const row = buildToolRow(p);
     // Nested subagent tool (`${subagentId}-tool-${n}`): route the row into
@@ -946,7 +954,7 @@ export const handlers = {
     // is found instead of leaking into the subagent result area.
     const saBlock = this._saBlocksBySaId?.get(saIdFromToolId(id));
     const root = saBlock || ((this.state.replaying && this._replayFrag) || this.streamEl);
-    const row = id ? root?.querySelector(`.tool-row[data-call-id="${CSS.escape(id)}"]`) : null;
+    const row = id ? (this.liveOutput?.rows.get(id) ?? root?.querySelector(`.tool-row[data-call-id="${CSS.escape(id)}"]`)) : null;
     if (!row) return;
     const outcome = globalThis.AsHubConversationPresentation.diagnosticState(p);
     row.classList.add(outcome === "failed" ? "err" : outcome === "ended" ? "ok" : outcome);
@@ -984,7 +992,7 @@ export const handlers = {
   },
 
   "agent:tool-output-chunk"(p) {
-    appendLiveOutputChunk(this, p?.chunk ?? "");
+    appendLiveOutputChunk(this, p?.chunk ?? "", p?.toolCallId);
   },
 
   "permission:request"(p) {
@@ -1042,7 +1050,7 @@ export const handlers = {
         `</div>` +
       `</div>`;
 
-    if ((p?.explicit && !p.desktopApplication) || p?.acpExtendedOption === null) card.querySelector('.approve-all')?.remove();
+    if ((p?.kind === 'file-write' && p.manualOnly === true) || (p?.explicit && !p.desktopApplication) || p?.acpExtendedOption === null) card.querySelector('.approve-all')?.remove();
     if (p?.requiresDesktop && p.acpExtendedOption !== undefined) card.querySelector('.approve')?.remove();
     if (Array.isArray(p?.items)) appendApprovalPreview(card.querySelector('.permission-main'), p.items);
 
@@ -1266,13 +1274,15 @@ export const handlers = {
       if (block && !block._saId) {
         block._saId = saId;
         this._saBlocksBySaId.set(saId, block);
+        const badge = block.querySelector(".subagent-type-badge");
+        if (badge && typeof p.label === "string" && p.label) badge.textContent = p.label;
         return;
       }
     }
     // Swarm / async launches have no launch tool call, hence no block —
     // create one from the event itself, or this subagent's inner tools
     // would spill into the main stream as a flat tool-group.
-    const block = createSubagentBlock(this, p?.type ?? "explore", p?.task ?? "");
+    const block = createSubagentBlock(this, typeof p?.label === "string" && p.label ? p.label : p?.type ?? "explore", p?.task ?? "");
     block._saId = saId;
     this._saBlocksBySaId.set(saId, block);
     this._subagent = block;
@@ -1333,6 +1343,16 @@ export const handlers = {
         tk.textContent = `↯ ${fmtNum(used)} tk`;
         head.appendChild(tk);
       }
+    }
+    const usage = p?.usage;
+    if (head && Number.isFinite(usage?.requests) && usage.requests > 0 && !head.querySelector('.subagent-usage-badge')) {
+      const badge = document.createElement('span');
+      badge.className = 'subagent-usage-badge';
+      const estimated = usage.estimatedRequests > 0 ? '≈' : '';
+      const seconds = `${(usage.elapsedMs / 1000).toFixed(1)} s`;
+      badge.textContent = `${usage.requests}× · ↑${estimated}${fmtNum(usage.input)} ↓${fmtNum(usage.output)} · ${seconds}`;
+      badge.title = `${t('subagent.usage')} · ${t('subagent.cachedInput')}: ${fmtNum(usage.cached)}${estimated ? ` · ${t('subagent.usageEstimated')}` : ''}`;
+      head.appendChild(badge);
     }
     // A resume ID points to a retained checkpoint. Older success frames may
     // lack a resumable flag, but failed or cancelled runs never offer one.

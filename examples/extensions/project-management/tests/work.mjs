@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import { createHash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import activate from "../index.mjs";
 
 function fixture(t) {
@@ -19,7 +20,7 @@ function fixture(t) {
   };
   const tasks = new Map(),
     disposals = [];
-  const open = ({ verifyDispatch = true } = {}) => {
+  const open = ({ verifyDispatch = true, local, python = false, catalog = () => c } = {}) => {
     const bus = new EventEmitter(),
       tools = new Map(),
       cleanups = [];
@@ -30,6 +31,8 @@ function fixture(t) {
         "ashub:collaboration:wait",
         "ashub:collaboration:deliver",
         ...(verifyDispatch ? ["ashub:collaboration:dispatch-receipt"] : []),
+        ...(local ? ["ashub:work:run-local"] : []),
+        ...(python ? ["ashub:work:python-local"] : []),
       ],
       bus,
       services: { dataDirectory: dir },
@@ -39,7 +42,9 @@ function fixture(t) {
       },
       onDispose: (fn) => cleanups.push(fn),
       call: async (name, p) => {
-        if (name === "ashub:catalog") return c;
+        if (name === "ashub:catalog") return catalog(p);
+        if (name === "ashub:work:run-local" && local) return local(p);
+        if (name === "ashub:work:python-local") return typeof python === 'function' ? python() : python;
         if (name === "ashub:collaboration:dispatch-receipt") {
           const [id, task] = p.taskId
             ? [p.taskId, tasks.get(p.taskId)]
@@ -50,7 +55,10 @@ function fixture(t) {
             messageDigest: createHash("sha256").update(task.message ?? "").digest("hex") };
         }
         assert.equal(name, "ashub:collaboration:wait");
-        const statuses = p.targets.map(({ id }) => ({ id, ...tasks.get(id) }));
+        const statuses = p.targets.map(({ id }) => {
+          const { delivery, ...status } = tasks.get(id) ?? {};
+          return { id, ...status };
+        });
         return {
           statuses,
           results: statuses
@@ -74,8 +82,9 @@ function fixture(t) {
     return {
       bus,
       close,
-      run: async (name, args = {}) => {
-        const r = await tools.get("project_work_" + name).execute(args);
+      tools,
+      run: async (name, args = {}, signal) => {
+        const r = await tools.get("project_work_" + name).execute(args, undefined, { signal });
         if (r.isError) throw Error(r.content);
         return JSON.parse(r.content);
       },
@@ -99,8 +108,248 @@ function fixture(t) {
       },
     ],
   };
-  return { c, tasks, open, spec, ...open() };
+  return { c, dir, tasks, open, spec, ...open() };
 }
+
+test('a local attempt with an unknown receipt is not replayed after reopening and cannot unlock successors', async t => {
+  const f = fixture(t);
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  let calls = 0;
+  const local = async ({ executor }) => {
+    assert.deepEqual(executor, { kind:'subagent', task:'Check this synthetic text' });
+    calls++; entered.resolve(); await release.promise;
+    throw Error('lost host receipt');
+  };
+  const runtime = f.open({ local });
+  const { work } = f.spec;
+  const spec = { ...f.spec, steps:[{ ...f.spec.steps[0], member:undefined,
+    executor:{ kind:'subagent', task:'Check this synthetic text' } }, f.spec.steps[1]] };
+  delete spec.steps[0].member;
+  await assert.rejects(f.run('plan',spec),/本地步骤/);
+  await runtime.run('plan',spec);
+  const args={ work,step:'a' }, signal=new AbortController().signal;
+  const pending=runtime.run('run_local',args,signal);
+  await entered.promise;
+  assert.equal((await runtime.run('run_local',args,signal)).state,'running_local');
+  release.resolve();
+  const receipt=await pending;
+  assert.equal(receipt.state,'local_unconfirmed');
+  runtime.close();
+  const restored=f.open({local});
+  assert.equal((await restored.run('run_local',args,signal)).attempt,receipt.attempt);
+  assert.equal(calls,1);
+  await assert.rejects(restored.run('review',{...args,attempt:receipt.attempt,decision:'accepted',reason:'Not verified'}),/未确认/);
+  await assert.rejects(restored.run('brief',{work,step:'b'}),/前置步骤尚未验收/);
+});
+
+test('known cancellation keeps usage and the host return time; another activation cannot review an active attempt', async t => {
+  const f = fixture(t), entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const controller = new AbortController();
+  let postReturn = false, clock = 1_000;
+  t.mock.method(Date, 'now', () => clock);
+  const local = async () => {
+    entered.resolve(); await release.promise;
+    clock = 1_100; postReturn = true;
+    return {state:'cancelled', usage:{requests:1}, result:'must not be published'};
+  };
+  const runtime = f.open({local, catalog: ({signal}) => {
+    if (postReturn) { assert.equal(signal.aborted, false); clock = 2_000; }
+    return f.c;
+  }});
+  const other = f.open({local}), base = {work:'cancelled-local',step:'a'};
+  const { member, ...spec } = f.spec.steps[0];
+  await runtime.run('plan', {...f.spec, work:base.work, steps:[{...spec,executor:{kind:'subagent',task:'Fixture'}}]});
+  const pending = assert.rejects(runtime.run('run_local',base,controller.signal), /"state":"cancelled"/);
+  await entered.promise;
+  const running = await other.run('status',base);
+  assert.equal(running.step.state, 'running_local');
+  await assert.rejects(other.run('review',{...base,attempt:running.step.attempt,decision:'blocked',reason:'premature'}), /未结束/);
+  controller.abort(); release.resolve(); await pending;
+  const status = await other.run('status',base);
+  assert.deepEqual(status.history[0].localReceipt,{state:'cancelled',usage:{requests:1}});
+  assert.equal(status.timing.hostCallMs,100);
+  await assert.rejects(other.run('run_local',{...base,previousAttempt:status.step.attempt},new AbortController().signal), /已确认未开始/);
+});
+
+test('a status read overlapping cancellation keeps its ledger and active markers consistent', async t => {
+  const f = fixture(t), entered = Promise.withResolvers(), settle = Promise.withResolvers();
+  const reading = Promise.withResolvers(), finishRead = Promise.withResolvers();
+  const controller = new AbortController(), base = {work:'status-overlap',step:'a'};
+  const local = async () => { entered.resolve(); await settle.promise; return {state:'cancelled'}; };
+  const runtime = f.open({local,python:true});
+  const peer = f.open({local,python:async () => { reading.resolve(); await finishRead.promise; return true; }});
+  const {member, ...spec} = f.spec.steps[0];
+  await runtime.run('plan',{work:base.work,goal:'Check simultaneous status',steps:[{...spec,executor:{kind:'python',script:'check.py',roles:[]}}]});
+  const pending = assert.rejects(runtime.run('run_local',base,controller.signal), /"state":"cancelled"/);
+  await entered.promise;
+  const readingStatus = peer.run('status',base);
+  await reading.promise;
+  controller.abort(); settle.resolve(); await pending;
+  finishRead.resolve();
+  assert.equal((await readingStatus).step.state,'running_local');
+  assert.equal((await peer.run('status',base)).step.state,'local_cancelled');
+});
+
+test('local status keeps host-call timing and measured usage from a failed attempt', async t => {
+  const f = fixture(t);
+  const runtime = f.open({local: async () => ({state:'failed', usage:{requests:1, estimatedRequests:1}})});
+  const work = 'local-timing', step = 'a';
+  await runtime.run('plan', {work, goal:'Read a timing receipt', steps:[{id:step, executor:{kind:'subagent', task:'Check this text'}, output:'receipt', criteria:'verified'}]});
+  await assert.rejects(runtime.run('run_local', {work,step}, new AbortController().signal), /"state":"failed"/);
+  const read = () => runtime.run('status', {work,step});
+  const before = await read();
+  assert.deepEqual(before.history[0].localReceipt, {state:'failed', usage:{requests:1, estimatedRequests:1}});
+  assert.equal(before.timing.hostCallMs, before.timing.returnedAt - before.timing.requestedAt);
+  assert.equal(before.timing.reviewWaitMs, undefined);
+  const review = {work,step,attempt:before.history[0].id,decision:'blocked',reason:'Host returned failure'};
+  await runtime.run('review', review);
+  const after = await read();
+  assert.equal(after.timing.reviewWaitMs, after.timing.reviewedAt - after.timing.returnedAt);
+  await runtime.run('review', review);
+  assert.deepEqual((await read()).timing, after.timing);
+});
+
+test('status paginates long rework evidence without truncating the latest receipt or losing attempts', async t => {
+  const f = fixture(t), base = { work:'many-reworks', step:'a' };
+  const row = { goal:'Check review history', steps:[{id:'a', member:'worker', output:'evidence', criteria:'review evidence', dependsOn:[],
+    attempts:Array.from({length:40}, (_, index) => ({id:`try-${index}`, taskId:`task-${index}`, review:{
+      decision:'revise', reason:'please revise', checks:Array.from({length:8}, (_, i) => ({criterion:i+1,outcome:'unmet',evidence:'\\'.repeat(420)}))
+    }})) }] };
+  const db = new DatabaseSync(path.join(f.dir,'work.sqlite'));
+  try {
+    db.exec('CREATE TABLE work (project TEXT, owner TEXT, name TEXT, data TEXT NOT NULL, PRIMARY KEY(project,owner,name))');
+    db.prepare('INSERT INTO work VALUES(?,?,?,?)').run('p','lead',base.work,JSON.stringify(row));
+  } finally { db.close(); }
+  f.tasks.set('task-39', {sourceId:'lead',recipientId:'worker',state:'completed',terminal:true});
+  const ids = [];
+  let historyOffset;
+  do {
+    const page = await f.run('status', {...base, historyOffset});
+    assert.equal(page.totalAttempts, ids.length ? 41 : 40);
+    assert.equal(page.host.result.delivery.summary,'verified output');
+    assert(JSON.stringify(page).length < 100_000);
+    assert(page.history.length > 0);
+    ids.push(...[...page.history].reverse().map(a=>a.id));
+    historyOffset = page.nextHistoryOffset;
+    assert.equal(page.hasMoreHistory, historyOffset !== undefined);
+    if (ids.length === page.history.length) {
+      const appended = structuredClone(row);
+      appended.steps[0].attempts.push({id:'added-between-pages',taskId:'task-39'});
+      const db = new DatabaseSync(path.join(f.dir,'work.sqlite'));
+      try { db.prepare('UPDATE work SET data=? WHERE name=?').run(JSON.stringify(appended),base.work); }
+      finally { db.close(); }
+    }
+  } while (historyOffset !== undefined);
+  assert.deepEqual(ids, row.steps[0].attempts.map(a=>a.id).reverse());
+});
+
+test('a maximally escaped review and its delivery fit the actual status tool cap', async t => {
+  const f = fixture(t), base = { work:'escaped-review', step:'a' };
+  const escaped = n => '\u0001'.repeat(n);
+  const criteria = Array.from({length:8}, (_, i) => `criterion ${i+1}`);
+  await f.run('plan', {work:base.work, goal:'Verify escaped review',steps:[{...f.spec.steps[0], criteria}]});
+  const brief = await f.run('brief', base);
+  receipt(f, brief);
+  const artifacts = criteria.map(() => ({label:escaped(120),path:escaped(1000)}));
+  f.tasks.set('task1', {sourceId:'lead',recipientId:'worker',state:'completed',terminal:true,revision:3,deliverySubmitted:true,
+    delivery:{ summary:escaped(2000), artifacts, unresolved:criteria.map(() => escaped(300)) }});
+  await f.run('review', {...base,attempt:brief.attempt,taskId:'task1',decision:'accepted',reason:escaped(420),
+    checks:criteria.map((_,i)=>({criterion:i+1,outcome:'met',evidence:escaped(420)})),
+    unresolved:criteria.map((_,i)=>({item:i+1,disposition:'resolved',reason:escaped(420)})),artifactIndexes:criteria.map((_,i)=>i+1)});
+  const tool = f.tools.get('project_work_status');
+  const result = await tool.execute(base);
+  assert.equal(result.isError,false);
+  assert(result.content.length > 100_000, 'fixture must exceed the default kernel cap');
+  assert(result.content.length <= tool.maxResultBytes);
+  assert.equal(JSON.parse(result.content).history[0].review.artifacts.length,8);
+});
+
+for (const changed of ['owner', 'disposed']) {
+  test(`a cancelled receipt does not persist after live scope becomes ${changed}`, async t => {
+    const f = fixture(t), controller = new AbortController();
+    const base = {work:`cancel-${changed}`,step:'a'};
+    const local = async () => {
+      controller.abort();
+      if (changed === 'owner') f.c.currentId = 'worker';
+      else runtime.close();
+      return {state:'cancelled', usage:{requests:1}};
+    };
+    const runtime = f.open({local});
+    const {member, ...spec} = f.spec.steps[0];
+    await runtime.run('plan',{work:base.work,goal:'Cancel across a scope change',steps:[{...spec,executor:{kind:'subagent',task:'Fixture'}}]});
+    const outcome = await runtime.run('run_local',base,controller.signal);
+    assert.equal(outcome.state,'local_unconfirmed');
+    f.c.currentId = 'lead';
+    const status = await f.open({local}).run('status',base);
+    assert.equal(status.history[0].localReceipt,undefined);
+    assert.equal(status.step.state,'local_unconfirmed');
+  });
+}
+
+test('unsupported Python plans do not claim a step; existing plans remain readable', async t => {
+  const f = fixture(t);
+  const local = () => assert.fail('unsupported execution must not dispatch');
+  const unsupported = f.open({local}), supported = f.open({local,python:true});
+  const work = 'python-capability';
+  const spec = {work,goal:'Check the capability',steps:[{id:'a',executor:{kind:'python',script:'check.py',roles:[]},output:'receipt',criteria:'valid receipt'}]};
+  await assert.rejects(unsupported.run('plan',spec),/不支持 Python/);
+  await supported.run('plan',spec);
+  await assert.rejects(unsupported.run('run_local',{work,step:'a'},new AbortController().signal),/不支持此本地执行器/);
+  const status = await unsupported.run('status',{work,step:'a'});
+  assert.equal(status.step.executorUnavailable,true);
+  assert.deepEqual(status.history,[]);
+});
+
+test('declared write work rejects a read-only or relocated member before recording a dispatch', async t => {
+  const f = fixture(t), root = path.join(f.dir, 'project');
+  const member = f.c.conversations.find(({ id }) => id === 'worker');
+  f.c.projects = [{ id:'p', cwd:root }];
+  member.cwd = root;
+  member.projectAccess = 'read-only';
+  const plan = { work:'write-check', goal:'Perform an isolated project edit', steps:[{ ...f.spec.steps[0], requiresWrite:true }] };
+  await assert.rejects(f.run('plan', plan), /只读/);
+  assert.deepEqual((await f.run('status')).works, []);
+  delete member.projectAccess;
+  await f.run('plan', plan);
+  member.readOnlyContext = true;
+  const step = { work:plan.work, step:'a' };
+  await assert.rejects(f.run('brief', step), /只读/);
+  delete member.readOnlyContext;
+  member.cwd = path.join(root, 'other');
+  await assert.rejects(f.run('brief', step), /根目录/);
+  assert.deepEqual((await f.run('status', step)).history, []);
+  member.cwd = root;
+  assert.equal((await f.run('brief', step)).send.id, member.id);
+});
+
+test("registered write steps still require the registered project root when preparing a brief", async (t) => {
+  const f = fixture(t);
+  const root = path.join(f.dir, "project");
+  const other = path.join(root, "other");
+  const project = { id: "p", cwd: root };
+  f.c.projects = [project];
+  const member = f.c.conversations.find(({ id }) => id === "worker");
+  member.cwd = root;
+  const goal = "Legacy work with a write scope";
+  const step = { id: "a", member: member.id, output: "Write only src/demo.js", criteria: "Verified", dependsOn: [], writePaths: ["src/demo.js"] };
+  const legacy = { spec: { goal, writeRoot: root, steps: [step] }, goal, steps: [{ ...step, attempts: [] }] };
+  const db = new DatabaseSync(path.join(f.dir, "work.sqlite"));
+  try {
+    db.exec("CREATE TABLE work (project TEXT, owner TEXT, name TEXT, data TEXT NOT NULL, PRIMARY KEY(project,owner,name))");
+    db.prepare("INSERT INTO work VALUES(?,?,?,?)").run("p", "lead", "legacy", JSON.stringify(legacy));
+  } finally {
+    db.close();
+  }
+
+  const brief = () => f.run("brief", { work: "legacy", step: "a" });
+  member.cwd = other;
+  await assert.rejects(brief(), /根目录/);
+  project.cwd = other;
+  await assert.rejects(brief(), /根目录/);
+  project.cwd = member.cwd = root;
+  assert.match((await brief()).send.message, /Write only src\/demo\.js/);
+});
+
 function receipt(f, b, id = "task1", recipient = "worker") {
   f.bus.emit("agent:tool-started", {
     name: "conversation_send",
@@ -140,6 +389,13 @@ test("normal flow holds dependencies until reviewed and carries accepted evidenc
   await assert.rejects(f.run("review", review), /结束/);
   f.tasks.get("task1").state = "completed";
   f.tasks.get("task1").terminal = true;
+  const timing = { createdAt:10, startedAt:20, finishedAt:40, queueMs:10, runMs:20 };
+  f.tasks.get("task1").timing = timing;
+  assert.deepEqual((await f.run("status", base)).timing, timing);
+  f.tasks.get("task1").receiptPersisted = false;
+  await assert.rejects(f.run("review", review), /尚未持久确认/);
+  await assert.rejects(f.run("brief", { ...base, step: "b" }), /前置/);
+  delete f.tasks.get("task1").receiptPersisted;
   assert.equal(
     (await f.run("status", { work: "paper" })).steps[0].state,
     "awaiting_review",
@@ -150,7 +406,10 @@ test("normal flow holds dependencies until reviewed and carries accepted evidenc
   );
   await assert.rejects(f.run("brief", { ...base, step: "b" }), /前置/);
   await f.run("review", review);
+  const reviewedTiming = (await f.run("status", base)).timing;
+  assert.equal(reviewedTiming.reviewWaitMs, reviewedTiming.reviewedAt - timing.finishedAt);
   await f.run("review", review);
+  assert.deepEqual((await f.run("status", base)).timing, reviewedTiming);
   assert.match(
     (await f.run("brief", { ...base, step: "b" })).send.message,
     /data.md 第 2 行/,

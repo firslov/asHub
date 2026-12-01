@@ -220,7 +220,7 @@
 }
 .session-list li:hover .session-actions,
 .session-list li:focus-within .session-actions,
-.session-list li:has(.confirming) .session-actions { opacity: 1; pointer-events: auto; }
+.session-list li:has(.session-pin-btn[aria-busy="true"]) .session-actions { opacity: 1; pointer-events: auto; }
 .session-actions > button {
   width: 24px;
   height: 24px;
@@ -243,34 +243,14 @@
 .session-actions > button svg { width: 13px; height: 13px; }
 .session-close:hover { background: var(--error-bg); color: var(--error); }
 
-/* Two-click confirm states (pinned visible via :has(.confirming) above). */
-.session-close.confirming,
-.terminal-close.confirming {
-  /* Keep confirmation actions legible in either palette. */
-  color: var(--on-error);
-  background: var(--red);
-  opacity: 1;
-  pointer-events: auto;
-  font-weight: 600;
-  animation: pulse-delete 0.6s ease-in-out infinite alternate;
-}
-@keyframes pulse-delete {
-  from { opacity: 0.8; }
-  to   { opacity: 1; }
-}
-.session-archive-btn.confirming {
-  color: var(--amber);
-  background: color-mix(in srgb, var(--amber) 10%, transparent);
-  opacity: 1;
-  pointer-events: auto;
-  font-weight: 600;
-  animation: pulse-archive 0.6s ease-in-out infinite alternate;
-}
-.session-archive-btn.confirming svg { display: none; }
-@keyframes pulse-archive {
-  from { opacity: 0.7; }
-  to   { opacity: 1; }
-}
+.sidebar-action-dialog h2 { overflow-wrap: anywhere; }
+.sidebar-action-dialog .project-footer { flex-wrap: wrap; }
+.sidebar-action-dialog [role="status"] { margin-inline-end: auto; color: var(--text-dim); }
+.sidebar-action-dialog [aria-disabled="true"],
+.session-actions > .session-pin-btn[aria-busy="true"] { cursor: wait; }
+.sidebar-action-dialog [aria-disabled="true"] { opacity: 0.55; }
+.session-actions > .session-pin-btn[aria-busy="true"] svg { display: none; }
+.session-actions > .session-pin-btn[aria-busy="true"]::after { content: "…" / ""; }
 
 /* ── Time bucket heads — .p-section spec ─ */
 .session-group-head {
@@ -546,6 +526,7 @@
   transition: opacity var(--dur-fast) var(--ease-out-expo);
 }
 .sidebar-resize:hover::after,
+.sidebar-resize:focus-visible::after,
 .app.sidebar-resizing .sidebar-resize::after { opacity: 1; }
 
 /* ── Narrow widths (container-driven; floor is 145px) ─────────────── */

@@ -8,6 +8,7 @@ import { compactReasoning } from "./stream/compact.js";
 import { forceScrollBottom } from "./stream/scroll.js";
 import { hideUsage } from "./stream/renderers.js";
 import { discardPendingThinking } from "./stream/thinking.js";
+import { createLiveOutputState } from "./stream/live-output.js";
 
 import { STATE_DEFAULTS } from "./state.js";
 import { t, lang, scanI18n } from "./i18n.js";
@@ -143,7 +144,7 @@ class SessionView extends HTMLElement {
     this.reply = { current: null, text: "", pendingChunkRender: false, liveSegment: false };
     this.thinking = { el: null, block: null };
     this.toolGroup = { current: null };
-    this.liveOutput = { lastRow: null, output: null, completed: new Set() };
+    this.liveOutput = createLiveOutputState();
     this.shellBlock = { current: null };
     this._subagent = null;
     this._subagentBlock = null;
@@ -236,7 +237,7 @@ class SessionView extends HTMLElement {
     this.reply = { current: null, text: "", pendingChunkRender: false, liveSegment: false };
     this.thinking = { el: null, block: null };
     this.toolGroup = { current: null };
-    this.liveOutput = { lastRow: null, output: null, completed: new Set() };
+    this.liveOutput = createLiveOutputState();
     this.shellBlock = { current: null };
     this._subagent = null;
     this._subagentBlock = null;

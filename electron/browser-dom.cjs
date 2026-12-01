@@ -35,9 +35,11 @@ function targetOperation(action, value, expected, dailyRequested) {
     el.type === 'password' || el.type === 'file' || /password|one-time-code|cc-/.test(el.autocomplete || '');
   if (action === 'upload' && !(tag === 'input' && node.type === 'file' && !node.webkitdirectory))
     return { blocked: 'Select a visible, single file upload control.' };
-  if (action === 'fill' && (!field || node.readOnly || sensitive(node)))
+  const writing = action === 'fill' || action === 'write';
+  if (writing && (!field || node.readOnly || sensitive(node)))
     return { blocked: 'Use manual control for this field.' };
-  if (action === 'fill' && node.maxLength >= 0) {
+  let requestedValue;
+  if (writing) {
     // Native value setters normalize text but bypass the editor's maxlength.
     // Measure the value this field type would store, without touching the live draft.
     const probe = document.createElement(tag);
@@ -46,7 +48,13 @@ function targetOperation(action, value, expected, dailyRequested) {
       probe.multiple = node.multiple;
     }
     probe.value = value;
-    if (probe.value.length > node.maxLength) return { blocked: 'Text exceeds the field’s maximum length.' };
+    // Textarea values use LF by HTML convention. For ordinary inputs, a
+    // write must preserve the requested text, unlike a browser_act fill.
+    requestedValue = action === 'fill' ? probe.value : tag === 'textarea' ? value.replace(/\r\n?/g, '\n') : value;
+    if (probe.value !== requestedValue)
+      return { blocked: 'This field cannot preserve the requested text. Use a textarea or supported editor.' };
+    if (node.maxLength >= 0 && requestedValue.length > node.maxLength)
+      return { blocked: 'Text exceeds the field’s maximum length.' };
   }
   if (
     action === 'click' &&
@@ -125,7 +133,7 @@ function targetOperation(action, value, expected, dailyRequested) {
   const identity = JSON.stringify([
     dailyPath,
     checked,
-    action === 'fill' ? node.value : null,
+    writing ? node.value : null,
     action === 'upload' ? [node.accept, node.multiple, node.webkitdirectory, Array.from(node.files || [], f => [f.name, f.size, f.lastModified])] : null,
     location.href,
     tag,
@@ -211,6 +219,8 @@ function targetOperation(action, value, expected, dailyRequested) {
     probe.value = value;
     return { verified: node.value === probe.value, actualValue: String(node.value).slice(0, 262145) };
   }
+  if (action === 'write')
+    return { verified: node.value === requestedValue, actualValue: String(node.value).slice(0, 262145) };
   return true;
 }
 
@@ -220,8 +230,24 @@ function checkedState(node) {
   if (value === undefined || value === 'mixed') return value;
   return value === true || value === 'true';
 }
-async function snapshot(page, check, references = true) {
-  const { nodes } = await page.command('Accessibility.getFullAXTree');
+// CDP cannot cancel an individual command. Race only the read, not the
+// snapshot or its caller: a late reply must never publish refs or dispatch.
+function readAX(page, signal, method, args) {
+  signal.throwIfAborted();
+  let abort, timer;
+  return new Promise((resolve, reject) => {
+    abort = () => reject(signal.reason);
+    timer = setTimeout(() => reject(Object.assign(Error('Accessibility observation timed out.'), { code: 'BROWSER_AX_TIMEOUT' })), 1000);
+    signal.addEventListener('abort', abort, { once: true });
+    page.command(method, args).then(resolve, reject);
+  }).finally(() => {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', abort);
+  });
+}
+
+async function snapshot(page, check, signal, references = true) {
+  const { nodes } = await readAX(page, signal, 'Accessibility.getFullAXTree');
   check();
   const byId = new Map(nodes.map((n) => [n.nodeId, n]));
   const items = [],
@@ -266,7 +292,7 @@ async function snapshot(page, check, references = true) {
   return { url: url.origin + url.pathname, items, truncated };
 }
 
-async function resolveTarget(page, ref, check, dailyRequested) {
+async function resolveTarget(page, ref, check, signal, dailyRequested) {
   const entry = page.refs.get(ref);
   if (!entry) throw Error('Expired element reference. Observe again.');
   const { frameTree } = await page.command('Page.getFrameTree');
@@ -280,7 +306,7 @@ async function resolveTarget(page, ref, check, dailyRequested) {
   });
   let editorObject, editorBinding;
   const call = async (action, value, expected, beforeDispatch) => {
-    const { nodes } = await page.command('Accessibility.getPartialAXTree', {
+    const { nodes } = await readAX(page, signal, 'Accessibility.getPartialAXTree', {
       backendNodeId: entry.node,
       fetchRelatives: false,
     });
@@ -332,9 +358,10 @@ async function resolveTarget(page, ref, check, dailyRequested) {
       check();
       return reply.result.value;
     },
-    async release() {
+    release() {
+      // Best-effort cleanup must not extend an AX timeout or an action result.
       for (const objectId of [object.objectId, editorObject?.objectId, editorBinding?.objectId].filter(Boolean))
-        await page.command('Runtime.releaseObject', { objectId }).catch(() => {});
+        void page.command('Runtime.releaseObject', { objectId }).catch(() => {});
     },
   };
 }

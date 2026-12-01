@@ -150,6 +150,24 @@ document.addEventListener("keydown", (ev) => {
   ev.stopImmediatePropagation();
 }, true);
 const sidebarResize = document.getElementById("sidebar-resize");
+const workspace = app.querySelector(".main");
+const syncSidebarWidth = () => {
+  const width = Number.parseFloat(window.getComputedStyle?.(app).getPropertyValue("--sidebar-w") ?? "");
+  if (Number.isFinite(width)) sidebarResize?.setAttribute("aria-valuenow", String(width));
+};
+const syncDrawerMode = (workspaceWidth) => {
+  const css = getComputedStyle(app);
+  // Above the narrow breakpoint the drawer is full size. Leave a readable
+  // 360px conversation and room for its two outer gutters when docking.
+  const drawer = Number.parseFloat(css.getPropertyValue("--panel-w"));
+  const gutters = 1.5 * Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
+  app.classList.toggle("drawer-overlays", workspaceWidth < drawer + 360 + gutters);
+};
+if (workspace && typeof ResizeObserver !== "undefined") {
+  syncDrawerMode(workspace.clientWidth);
+  new ResizeObserver(([entry]) => syncDrawerMode(entry.contentRect.width)).observe(workspace);
+}
+window.matchMedia?.("(min-width: 701px) and (max-width: 1100px)")?.addEventListener?.("change", syncSidebarWidth);
 
 const setSidebarWidth = (w) => {
   const clamped = Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, w));
@@ -162,6 +180,7 @@ try {
   const stored = parseInt(localStorage.getItem(LS_SIDEBAR_W) ?? "", 10);
   if (Number.isFinite(stored)) setSidebarWidth(stored);
 } catch {}
+syncSidebarWidth();
 
 sidebarResize?.addEventListener("mousedown", (ev) => {
   if (app.classList.contains("sidebar-collapsed")) return;
@@ -198,8 +217,7 @@ sidebarResize?.addEventListener("keydown", (ev) => {
 });
 sidebarResize?.addEventListener("dblclick", () => {
   app.style.removeProperty("--sidebar-w");
-  const width = document.getElementById("sidebar")?.getBoundingClientRect().width;
-  if (width) sidebarResize?.setAttribute("aria-valuenow", String(Math.round(width)));
+  syncSidebarWidth();
   try { localStorage.removeItem(LS_SIDEBAR_W); } catch {}
 });
 

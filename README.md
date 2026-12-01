@@ -17,17 +17,18 @@ Available for **macOS (Apple Silicon / Intel), Windows x64 and Linux x64**. The 
 
 ## Highlights
 
-**[v0.21.9](https://github.com/firslov/asHub/releases/tag/v0.21.9)** updates the agent-sh kernel to 0.17.0 and improves long-running tasks, Personal Assistant memory, and device interconnect.
+**[asHub v0.22.0](https://github.com/firslov/asHub/releases/tag/v0.22.0)** brings reusable roles, clearer project handoffs, and better ways to inspect work and read past conversations.
 
-- **Subagents:** cancelled, partial, and completed runs are distinct in live views and history. Transient stream failures retry the current model request and keep completed tool results. In the same conversation, you can continue completed or partial runs whose history is still available, reusing the original task and tool results within the original permissions.
-- **Personal Assistant:** search authorized conversation excerpts alongside saved memories, choose a separate model for background organization, and optionally build project decision overviews that point back to their evidence. The plugin is included starting with asHub 0.21.10 and can be enabled in Plugins.
-- **Device interconnect:** see which computer is running the task, return to the device list, and resync a slow conversation without losing the draft or automatically resending a message.
+- **Custom subagents and Python workflows:** save [custom roles](docs/custom-subagents.md) for reuse in the same project or define one for a single task. The [Python workflow preview](docs/python-workflows.md) runs on macOS: review the script, input, and role bindings before each run. An isolated script calls saved roles for text-only work, with no file tools. The script has no shell, network, or direct workspace access.
+- **Project collaboration and Work log:** enable [Project Management](examples/extensions/project-management) to assign steps, track delivery receipts, and review results before unblocking dependent steps. Expand a reply’s **Work log** to inspect thinking and tool activity separately from the answer.
+- **Archives:** in the desktop **Archive** drawer, read or restore a conversation, or confirm permanent deletion of its saved history. With a compatible remote client and gateway, you can read archived Agent conversation history from authorized, existing shared directories. The remote archive view is read-only: it cannot restore or delete archived conversations.
+- **Personal Assistant:** included with the app and off by default on a fresh install. Enable it in **Plugins → Local extensions** without a separate ZIP. Turning it on does not authorize memory learning or background model use.
 
 | Capability | Experience |
 | --- | --- |
-| Sessions & projects | Create and delete conversations within projects; sort sessions by recent activity, search, pin, archive and restore history |
-| Conversation collaboration | Send tasks, follow receipts, supplement work and surface blockers to the coordinator; optional Git worktrees isolate changes |
-| Readable execution | Replies and progress first; thinking and tool output stay in expandable details |
+| Sessions & projects | Organize conversations by project, sort by recent activity, search and pin; read, restore or permanently delete saved history from the desktop Archive drawer |
+| Conversation collaboration | Send tasks, follow receipts, supplement work, report blockers and record reviews; optional Git worktrees isolate changes |
+| Readable execution | Replies and progress first; thinking and tool output stay in the expandable Work log |
 | Tasks, subagents & workflows | Task progress, built-in and [custom subagents](docs/custom-subagents.md), and [Python workflows](docs/python-workflows.md) that orchestrate isolated roles |
 | Models & context | Codex sign-in, model search and native thinking levels; inspect context and reported cache usage |
 | Reviewable actions | Permission prompts, change previews, session-wide approval and background notifications |
@@ -37,7 +38,7 @@ Available for **macOS (Apple Silicon / Intel), Windows x64 and Linux x64**. The 
 | Proxy controls | Choose a global proxy default and override it per conversation |
 | Persistent work | Saved conversations, branches, rewind, Markdown export and downloadable workspace results |
 | A consistent interface | Warm light and graphite dark themes; English and Chinese; display scaling and a collapsible status bar |
-| Device interconnect · preview | Continue authorized conversations on another computer or in the mobile web app |
+| Device interconnect · preview | Continue authorized conversations or read authorized archives on another computer or in the mobile web app |
 
 <details>
 <summary>Dark workspace</summary>
@@ -103,7 +104,7 @@ chmod +x ./asHub-*.AppImage
 
 The target computer must be online, awake, and running asHub. To keep access after closing the window, turn on **Settings → Background activity → Keep running when the window closes**. Quitting asHub or putting the computer to sleep can still interrupt access.
 
-Only conversations in authorized, existing directories are shared. Restore archived conversations on the desktop first. On mobile you can follow streamed replies, view authorized image attachments, change models, and approve individual operations. When sync takes too long, choose **Resync this conversation** to keep your draft and check pending sends without sending them again. Mobile access and voice input require a compatible gateway. The relay forwards content without persisting conversation bodies; it is not end-to-end encrypted.
+Only conversations in authorized, existing directories are shared. On a supported device, open **Archive** in the remote client to read eligible archived conversations without restoring them. To continue or permanently delete an archived conversation, use the desktop **Archive** drawer. On mobile you can follow streamed replies, view authorized image attachments, change models, and approve individual operations. When sync takes too long, choose **Resync this conversation** to keep your draft and check pending sends without sending them again. Mobile access and voice input require a compatible gateway. The relay forwards content without persisting conversation bodies; it is not end-to-end encrypted.
 
 ## Plugins
 

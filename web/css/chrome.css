@@ -759,8 +759,12 @@
 .quick-create-modal { border-radius: var(--radius-lg); padding: 24px; }
 .quick-create-modal input { min-height: 38px; }
 
-/* Dock only when the remaining workspace can hold a readable conversation. */
-.app.drawer-overlays { --drawer-reserve: 0px; --drawer-gutter: 0px; }
+/* Use the workspace after sidebar and toolbar sizing, in the same layout pass.
+   Dock only if the 380px panel, 360px conversation and two .75rem gutters fit. */
+.app > .main { container: drawer-workspace / inline-size; }
+@container drawer-workspace (width < calc(740px + 1.5rem)) {
+  .app > .main .live-wrap { --drawer-reserve: 0px; --drawer-gutter: 0px; }
+}
 @media (min-width: 701px) and (max-width: 1100px) {
   .app:not(.sidebar-collapsed) { --sidebar-w: 240px; }
 }

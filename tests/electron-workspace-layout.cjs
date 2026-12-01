@@ -327,8 +327,8 @@ app.whenReady().then(async () => {
         await resize(width);
         await js(`document.querySelector('#sidebar-resize').focus()`);
         keyboard('End');
-        await until(() => js(`document.querySelector('#sidebar-resize').getAttribute('aria-valuenow')==='480'`), 'wide sidebar from keyboard');
-        await sleep(400);
+        await until(() => js(`document.querySelector('#sidebar-resize').getAttribute('aria-valuenow')==='480' &&
+          Math.abs(document.querySelector('#sidebar').getBoundingClientRect().width - 480) < 0.5`), 'wide sidebar from keyboard');
         const closed = await terminalWidth();
         await js(`document.querySelector('#config-toggle').focus()`);
         keyboard('Enter');
@@ -344,6 +344,26 @@ app.whenReady().then(async () => {
         await until(() => js(`document.querySelector('#config-overlay').hidden && document.activeElement.id==='config-toggle'`), 'Settings returns focus');
         assert.equal(await js(`localStorage.getItem('ash.sidebar-width')`), '480');
       }
+      // Resizing the workspace via the tool rail must update the open drawer in
+      // the same layout pass, without waiting for a ResizeObserver callback.
+      await resize(1340);
+      const rail = await js(`(() => {
+        const settings = document.querySelector('#config-toggle');
+        const labels = document.querySelector('#rail-labels-toggle');
+        const terminal = document.querySelector('.live-wrap .terminal');
+        const workspace = document.querySelector('.main');
+        const reserve = () => workspace.clientWidth - terminal.getBoundingClientRect().width;
+        settings.click();
+        const docked = reserve();
+        labels.click();
+        const overlaid = reserve();
+        labels.click();
+        const redocked = reserve();
+        document.querySelector('#config-close').click();
+        return { docked, overlaid, redocked };
+      })()`);
+      assert(rail.docked >= 370 && rail.overlaid < 2 && rail.redocked >= 370, JSON.stringify(rail));
+      await resize(1440);
       await js(`document.querySelector('#sidebar-resize').dispatchEvent(new MouseEvent('dblclick'));`);
       assert.equal(await js(`document.querySelector('#sidebar-resize').getAttribute('aria-valuenow')`), '260');
       await resize(1100);

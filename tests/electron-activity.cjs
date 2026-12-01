@@ -207,5 +207,75 @@ app.whenReady().then(async()=>{
   await fs.promises.writeFile(path.join(process.env.ASHUB_ACTIVITY_OUTPUT||os.tmpdir(),`ashub-work-log-${theme}-${width}.png`),(await win.webContents.capturePage()).toPNG());
   console.log('PASS activity detail layout and 31 + 17 call log',theme,width,result);
  }
+ const replay = await run(`(async()=>{
+  const {activity,groups,buildToolRow}=fixture;
+  const shell=document.createElement('div');shell.hidden=true;
+  const index=new DOMParser().parseFromString(await (await fetch('/index.html')).text(),'text/html');
+  shell.append(...[...index.body.children].filter(n=>n.tagName!=='SCRIPT'));document.body.append(shell);
+  await import('/js/session-view.js');
+  const { _insertReplayFragmentChunked: mount }=customElements.get('session-view').prototype;
+  const stream=document.querySelector('.session-stream');
+  const originalIdle=window.requestIdleCallback;
+  try {
+   const trial = (boundary) => {
+    stream.replaceChildren();
+    const frag=document.createDocumentFragment(), next=[], s={id:'fixture',_replayInsertToken:0,_replayFrag:frag,
+      state:{replaying:true,currentTurn:12},streamEl:stream,toolGroup:{},scroll:{stickToBottom:true},_finishReplayInsert(){}};
+    window.requestIdleCallback=fn=>next.push(fn);
+    activity.resetActivity(s);
+    for(let i=0;i<19;i++) frag.append(document.createElement('p'));
+    const batch=(first,n)=>{
+      activity.activityEvent(s,'agent:processing-start');
+      for(let j=0;j<n;j++){
+        const row=buildToolRow({toolCallId:String(first+j),name:'read_file',kind:'read'});
+        row.classList.add('ok');row.dataset.fixtureId=String(first+j);groups.appendToGroup(s,row);
+      }
+      groups.closeToolGroup(s);
+      activity.beginActivityFrame(s,{ts:Date.UTC(2026,0,1,15,31,first===1?41:45)});
+      activity.activityEvent(s,'agent:processing-done');
+    };
+    batch(1,22);
+    const pending=document.createElement('div');pending.className='agent-box pending';frag.append(pending);
+    mount.call(s,frag);
+    if(boundary==='reply') {
+      const reply=document.createElement('p');reply.className='agent-reply';reply.textContent='Visible boundary';frag.prepend(reply);
+    }
+    if(boundary==='turn') s.state.currentTurn++;
+    batch(23,21);
+    const split=stream.querySelectorAll('.execution-activity').length===1&&frag.querySelectorAll('.execution-activity').length===1;
+    const open=stream.querySelector('.execution-activity-head');open.click();
+    while(next.length) next.shift()();
+    const boxes=[...stream.querySelectorAll('.execution-activity')];
+    return {split,counts:boxes.map(b=>b.querySelectorAll('.tool-row').length),headerRetained:open===boxes[0].querySelector('button'),
+      expanded:!boxes[0].querySelector('.execution-activity-body').hidden,latest:boxes.at(-1).querySelector('time').dateTime,
+      ordered:[...stream.querySelectorAll('.tool-row')].every((row,i)=>row.dataset.fixtureId===String(i+1)),pendingLast:stream.lastElementChild===pending};
+   };
+   const records=[trial('none'),trial('reply'),trial('turn')];
+   stream.replaceChildren();
+   const frag=document.createDocumentFragment(), next=[];
+   const s={id:'fixture',_replayInsertToken:0,_replayFrag:frag,state:{replaying:true,currentTurn:0},streamEl:stream,
+     reply:{text:''},thinking:{},toolGroup:{},scroll:{stickToBottom:true},_finishReplayInsert(){}};
+   window.requestIdleCallback=fn=>next.push(fn);
+   activity.resetActivity(s);
+   for(let i=0;i<18;i++) frag.append(document.createElement('p'));
+   const queued=id=>{
+    const sep=document.createElement('div');sep.className='turn-sep';
+    const box=document.createElement('div');box.className='agent-box pending';box.dataset.queueId=id;
+    box.innerHTML='<span class="q-text">queued</span>';frag.append(sep,box);return box;
+   };
+   const first=queued('first'),second=queued('second');
+   mount.call(s,frag);
+   const {handlers}=await import('/js/sse.js');
+   handlers['agent:query'].call(s,{query:'first consumed',queueId:'first'},{ts:Date.UTC(2026,0,1)});
+   while(next.length) next.shift()();
+   const boxes=[...stream.querySelectorAll('.agent-box')];
+   return {records,queue:{count:boxes.length,original:boxes[0]===first&&boxes[1]===second,
+    pending:boxes.filter(b=>b.classList.contains('pending')).map(b=>b.dataset.queueId),separators:stream.querySelectorAll('.turn-sep').length}};
+  } finally {window.requestIdleCallback=originalIdle;shell.remove();}
+ })()`);
+ const expectedReplay={split:true,headerRetained:true,expanded:true,latest:'2026-01-01T15:31:45.000Z',ordered:true,pendingLast:true};
+ assert.deepEqual(replay.records,[{...expectedReplay,counts:[43]},{...expectedReplay,counts:[22,21]},{...expectedReplay,counts:[22,21]}]);
+ assert.deepEqual(replay.queue,{count:2,original:true,pending:['second'],separators:2});
+ console.log('PASS replay mount seam: 22 + 21 merges when eligible without crossing replies or user turns');
 }).then(()=>finish(0),e=>{console.error(e);finish(1)});
 function finish(code){clearTimeout(watchdog);win?.destroy();server?.close();try{fs.rmSync(profile,{recursive:true,force:true})}catch{}app.exit(code);}

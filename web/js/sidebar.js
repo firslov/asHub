@@ -25,9 +25,10 @@ let sidebarActionDialog;
 let pendingConfirmation = null;
 let pinPending = null;
 
-const restoreActionFocus = (opener, fallback = null) => {
+const restoreActionFocus = (opener, fallback = null, closedDialog = null, ownedFocus = false) => {
   const focused = document.activeElement;
-  if (focused && focused !== document.body && focused !== opener) return;
+  // A closed native dialog can briefly retain focus when its opener was removed.
+  if (!ownedFocus && focused && focused !== document.body && focused !== opener && !closedDialog?.contains(focused)) return;
   for (const target of [opener, fallback]) {
     if (!target?.isConnected || target.closest("[hidden], [inert]") || !target.getClientRects().length) continue;
     target.focus({ preventScroll: true });
@@ -41,7 +42,7 @@ const preventRepeatedActivation = (ev) => {
 
 const sidebarActionBusy = () => pendingConfirmation !== null || pinPending !== null;
 
-const confirmSidebarAction = (opener, list, id, action, question, run) => {
+export const confirmSidebarAction = (opener, list, id, action, question, run, detail = '', fallbackFocus = null) => {
   if (sidebarActionBusy()) return;
   if (!sidebarActionDialog) {
     const dialog = document.createElement("dialog");
@@ -49,6 +50,7 @@ const confirmSidebarAction = (opener, list, id, action, question, run) => {
     dialog.setAttribute("aria-labelledby", "sidebar-action-title");
     dialog.innerHTML = `<div class="project-form">
       <h2 id="sidebar-action-title"></h2>
+      <p id="sidebar-action-detail" class="project-note" hidden></p>
       <div class="project-footer">
         <span role="status"></span>
         <button type="button" class="p-btn" autofocus></button>
@@ -61,12 +63,13 @@ const confirmSidebarAction = (opener, list, id, action, question, run) => {
     let running = false;
     const finish = (preferredFocus = null) => {
       const action = pendingConfirmation;
+      const ownedFocus = !!action.fallbackFocus && dialog.contains(document.activeElement);
       dialog.close();
       pendingConfirmation = null;
       const replacement = !action.opener.isConnected && action.list
         .querySelector(`li[data-session-id="${CSS.escape(action.id)}"]`)
         ?.querySelector(`.${action.opener.classList[0]}`);
-      restoreActionFocus(replacement || action.opener, preferredFocus || document.getElementById("sidebar-view-select"));
+      restoreActionFocus(replacement || action.opener, preferredFocus || action.fallbackFocus?.() || document.getElementById("sidebar-view-select"), dialog, ownedFocus);
     };
     const dismiss = () => { if (pendingConfirmation && !running) finish(); };
     cancel.addEventListener("click", dismiss);
@@ -112,13 +115,17 @@ const confirmSidebarAction = (opener, list, id, action, question, run) => {
       }
     });
     document.body.appendChild(dialog);
-    sidebarActionDialog = { dialog, title, cancel, confirm };
+    sidebarActionDialog = { dialog, title, detail: dialog.querySelector('#sidebar-action-detail'), cancel, confirm };
   }
   const ui = sidebarActionDialog;
   ui.title.textContent = question;
+  ui.detail.textContent = detail;
+  ui.detail.hidden = !detail;
+  if (detail) ui.dialog.setAttribute('aria-describedby', ui.detail.id);
+  else ui.dialog.removeAttribute('aria-describedby');
   ui.cancel.textContent = t("cancel");
   ui.confirm.textContent = action;
-  pendingConfirmation = { opener, list, id, run };
+  pendingConfirmation = { opener, list, id, run, fallbackFocus };
   ui.dialog.showModal();
   ui.cancel.focus();
 };

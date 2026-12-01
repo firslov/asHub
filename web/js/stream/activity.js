@@ -138,6 +138,13 @@ function mergeAdjacent(record) {
   while (merge(record, records.get(record.box.nextElementSibling))) { /* drain adjacent records */ }
 }
 
+// A replay batch may settle while its predecessor is already mounted.
+// Recheck only the new adjacency once both are siblings.
+export function mergeActivityAtReplayBoundary(first) {
+  const record = records.get(first);
+  if (record && records.has(first.previousElementSibling)) mergeAdjacent(record);
+}
+
 export function refreshActivity(node) {
   const box = node?.closest?.(".execution-activity");
   const record = box && records.get(box);

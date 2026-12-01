@@ -10,17 +10,25 @@ interface SessionServiceOptions {
   events?: HostEvents;
   busy(session: Session): boolean;
   thinking(session: Session): unknown;
+  onTurnSettled?(id: string): void;
   projectTaskProfile?(kind: Session['kind']): ProjectTaskProfile | undefined;
   projectTaskAuthorized?(kind: Session['kind'], projectId: string): boolean;
   writeNetworkPolicy?: typeof writeNetworkPolicy;
 }
 
 class SessionRegistry extends Map<string, Session> {
-  constructor(private changed: (id: string) => void) { super(); }
+  constructor(private changed: (id: string) => void, private turnSettled?: (id: string) => void) { super(); }
   override set(id: string, session: Session): this {
     const previous = this.get(id);
     if (previous && previous !== session) previous._onHostChange = undefined;
-    session._onHostChange = () => { if (this.get(id) === session) this.changed(id); };
+    session._onHostChange = reason => {
+      if (this.get(id) !== session) return;
+      this.changed(id);
+      // Only live, current turn boundaries; replay does not publish these changes.
+      if (!session.isProcessing && (reason === 'agent:processing-done' || reason === 'agent:cancelled' || reason === 'agent:error')) {
+        try { this.turnSettled?.(id); } catch (error) { console.error('[hub] turn settlement observer failed:', error); }
+      }
+    };
     super.set(id, session);
     this.changed(id);
     return this;
@@ -46,7 +54,7 @@ export class SessionService {
   readonly sessions: Map<string, Session>;
   constructor(private options: SessionServiceOptions) {
     this.events = options.events ?? new HostEvents();
-    this.sessions = new SessionRegistry(id => this.events.publish('sessions', id));
+    this.sessions = new SessionRegistry(id => this.events.publish('sessions', id), options.onTurnSettled);
   }
   /** Shared commit port for host operations and the legacy settings route.
    * Failed persistence must not announce a network change. */

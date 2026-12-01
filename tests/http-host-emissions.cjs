@@ -10,10 +10,10 @@ async function waitFor(read, message) {
   while (Date.now() < deadline) { const value = read(); if (value) return value; await new Promise(resolve => setTimeout(resolve, 10)); }
   assert.fail(message);
 }
-async function fixture() {
+async function fixture(options = {}) {
   const e = env(), bridges = [];
   const { startHub } = e.load('src/hub.ts');
-  const app = startHub({ host: '127.0.0.1', port: 0, webRoot: path.join(__dirname, '..', 'web'), makeBridge: options => {
+  const app = startHub({ host: '127.0.0.1', port: 0, webRoot: path.join(__dirname, '..', 'web'), ...options, makeBridge: options => {
     const bridge = new Bridge(options); bridge.writePty = () => {}; bridges.push(bridge); return bridge;
   } });
   if (!app.server.listening) await once(app.server, 'listening');
@@ -132,6 +132,32 @@ test('successful PTY input invalidates public session ordering while failed or i
     await tick(); const unchanged = (await f.api('/api/host/snapshot')).value;
     assert.equal(unchanged.revision, revision); assert.equal(f.events.filter(event => event.data.kind === 'sessions').length, count);
     assert.equal(unchanged.sessions.find(session => session.instanceId === id).lastModified, 200000);
+  } finally { await f.close(); }
+});
+
+test('embedding gets live settlement of completed, cancelled and failed turns even without a conversation stream', async () => {
+  const settled = [];
+  const f = await fixture({ onConversationTurnSettled: id => settled.push(id) });
+  try {
+    const { value: first } = await f.api('/sessions', { cwd: f.e.dir });
+    const { value: second } = await f.api('/sessions', { cwd: f.e.dir });
+    const a = first.instanceId, b = second.instanceId;
+    let finish;
+    f.bridges[0].submit = () => new Promise(resolve => { finish = resolve; });
+    assert.equal((await f.api(`/${a}/submit`, { query: 'fixture success' })).status, 200);
+    assert.deepEqual(settled, []);
+    finish({ stopReason: 'end_turn' });
+    await waitFor(() => settled.length === 1, 'completion was not observed');
+    f.bridges[1].submit = async () => { throw Error('fixture error'); };
+    assert.equal((await f.api(`/${b}/submit`, { query: 'fixture failure' })).status, 200);
+    await waitFor(() => settled.length === 2, 'failure was not observed');
+    assert.equal((await f.api(`/${b}/cancel`, {})).status, 200);
+    assert.deepEqual(settled, [a, b, b]);
+    f.bridges[0].emit('event', {name: 'agent:queued-submit', payload: {query: 'queued fixture', queueId: 'queued'}});
+    f.bridges[0].emit('event', {name: 'agent:queued-done', payload: {dropped: true, queueId: 'withdrawn'}});
+    assert.deepEqual(settled, [a, b, b], 'withdrawing a queued message is not a turn boundary');
+    f.bridges[0].emit('event', {name: 'agent:queued-done', payload: {queueId: 'queued'}});
+    assert.deepEqual(settled, [a, b, b, a]);
   } finally { await f.close(); }
 });
 

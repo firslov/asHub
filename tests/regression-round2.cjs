@@ -8,7 +8,7 @@ const findings=[];
 function ast(file){return ts.createSourceFile(file,fs.readFileSync(path.join(root,file),'utf8'),ts.ScriptTarget.Latest,true);}
 function find(sf,p){let out;function walk(n){if(!out&&p(n))out=n;if(!out)ts.forEachChild(n,walk);}walk(sf);assert(out,'AST not found');return out;}
 function method(file,name,ctx){const sf=ast(file),n=find(sf,n=>ts.isMethodDeclaration(n)&&n.name?.text===name);return vm.runInContext(ts.transpileModule('({'+n.getText(sf)+'})['+JSON.stringify(name)+']',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,ctx);}
-function hub(e){return e.load('src/hub.ts','export const audit={startHub,createSession,submit,openSseMulti,routeEvent,flushSegment,saveSessionMeta,savePinnedSessions,loadPinnedSessions,togglePin,closeSession,shutdownHub,archiveSession,unarchiveSession,dropContext,getContext,serveUpload,listInstalledSkills,uninstallSkill};').audit;}
+function hub(e){return e.load('src/hub.ts','export const audit={startHub,createSession,submit,openSseMulti,routeEvent,flushSegment,saveSessionMeta,savePinnedSessions,loadPinnedSessions,togglePin,closeSession,shutdownHub,archiveSession,unarchiveSession,deleteArchivedSession,loadArchivedSessions,restoreSessions,dropContext,getContext,serveUpload,listInstalledSkills,uninstallSkill};').audit;}
 async function create(extra={}){const e=env(extra),h=hub(e),ss=new Map(),s=await h.createSession(ss,{makeBridge:o=>new Bridge(o)},e.dir);return {e,h,ss,s};}
 const frame=f=>JSON.parse(f.split('data: ')[1]);
 async function check(id,fn){try{const detail=await fn();findings.push({id,passed:true,detail});console.log('PASS',id,JSON.stringify(detail));}catch(e){findings.push({id,passed:false,error:e.stack});console.log('FAIL',id,e.stack);}}
@@ -115,6 +115,110 @@ await check('R11 backend awaiting ready is closed when archive wins',async()=>{
 });
 await check('R12 concurrent unarchives share a single session identity',async()=>{
  const {h,s,ss}=await create();await h.archiveSession(req({id:s.id}),new Res(),ss);const a=new Res(),b=new Res();await Promise.all([h.unarchiveSession(req({id:s.id}),a,ss,{makeBridge:o=>new Bridge(o)}),h.unarchiveSession(req({id:s.id}),b,ss,{makeBridge:o=>new Bridge(o)})]);assert([a.statusCode,b.statusCode].sort().join(',')==='200,409'&&ss.size===1,'duplicate unarchive accepted');
+});
+await check('archive deletion and restoration cannot change the same conversation concurrently',async()=>{
+ const real=require('node:fs');
+ let entered,release;
+ const started=new Promise(resolve=>entered=resolve),gate=new Promise(resolve=>release=resolve);
+ const {e,h,s,ss}=await create({modules:{'node:fs':{...real,promises:{...real.promises,
+   async writeFile(file,...args){if(String(file).endsWith('.deleted')){entered();await gate;}return real.promises.writeFile(file,...args);},
+ }}}});
+ await h.archiveSession(req({id:s.id}),new Res(),ss);
+ const index=path.join(e.dir,'hub-sessions','archived.json');
+ const version=JSON.parse(fs.readFileSync(index,'utf8'))[s.id].revision;
+ const request=req({},'/', 'DELETE'); request.headers['if-match']=`"${version}"`;
+ const deleted=new Res();
+ let changes=0;
+ const deleting=h.deleteArchivedSession(request,deleted,ss,s.id,()=>changes++);
+ await started;
+ const restored=new Res();
+ try {
+   await h.unarchiveSession(req({id:s.id}),restored,ss,{makeBridge:o=>new Bridge(o)});
+   assert(restored.statusCode===409&&!ss.has(s.id),'restore passed before the tombstone was written');
+ } finally { release();await deleting; }
+ assert(deleted.statusCode===204&&changes===1&&!ss.has(s.id),'deletion did not settle exactly once');
+ assert(!Object.hasOwn(JSON.parse(fs.readFileSync(index,'utf8')),s.id),'deleted archive remains indexed');
+});
+await check('a failed archive index read does not overwrite unrelated archives',async()=>{
+ const real=require('node:fs');
+ let fail=false;
+ const {e,h,s,ss}=await create({modules:{'node:fs':{...real,promises:{...real.promises,
+   async readFile(file,...args){if(fail&&String(file).endsWith('/archived.json'))throw Error('simulated EIO');return real.promises.readFile(file,...args);},
+ }}}});
+ await h.archiveSession(req({id:s.id}),new Res(),ss);
+ const index=path.join(e.dir,'hub-sessions','archived.json');
+ const saved=JSON.parse(fs.readFileSync(index,'utf8'));
+ saved[s.id]=41; saved.bbbbbb=42; // Exercise a legacy target and a separate legacy record.
+ fs.writeFileSync(index,JSON.stringify(saved));
+ const before=fs.readFileSync(index,'utf8');
+ const request=req({},'/', 'DELETE'); request.headers['if-match']='"41"';
+ fail=true;
+ let rejected=false;
+ try {await h.deleteArchivedSession(request,new Res(),ss,s.id,()=>{});} catch {rejected=true;}
+ assert(rejected&&fs.readFileSync(index,'utf8')===before,'a failed read erased an unrelated archive');
+ fail=false;
+ const retry=new Res();await h.deleteArchivedSession(request,retry,ss,s.id,()=>{});
+ assert(retry.statusCode===204&&JSON.stringify(JSON.parse(fs.readFileSync(index,'utf8')))==='{"bbbbbb":42}','cleanup did not preserve the legacy record');
+});
+await check('restore metadata I/O failure leaves the archive intact',async()=>{
+ const real=require('node:fs');
+ let fail=false;
+ const {e,h,s,ss}=await create({modules:{'node:fs':{...real,promises:{...real.promises,
+   async readFile(file,...args){if(fail&&String(file).endsWith('.meta.json'))throw Error('simulated EIO');return real.promises.readFile(file,...args);},
+ }}}});
+ await h.archiveSession(req({id:s.id}),new Res(),ss);
+ const metaFile=path.join(e.dir,'hub-sessions',s.id+'.meta.json');
+ const original=fs.readFileSync(metaFile,'utf8');
+ const opts={makeBridge:o=>new Bridge(o)};
+ const failed=new Res();fail=true;await h.unarchiveSession(req({id:s.id}),failed,ss,opts);
+ assert(failed.statusCode===500&&!ss.has(s.id)&&(await h.loadArchivedSessions()).has(s.id)&&fs.readFileSync(metaFile,'utf8')===original,'failed metadata read changed the saved session');
+ fail=false;
+ const retry=new Res();await h.unarchiveSession(req({id:s.id}),retry,ss,opts);
+ assert(retry.statusCode===200&&ss.get(s.id)?.cwd===s.cwd,'retry failed to restore original working directory');
+});
+await check('startup retries a transient archive index read without reviving archived sessions',async()=>{
+ const real=require('node:fs');
+ let startupReads=0,restart=false;
+ const {e,h,s,ss}=await create({modules:{'node:fs':{...real,promises:{...real.promises,
+   async readFile(file,...args){
+     if(restart&&path.basename(String(file))==='archived.json'&&++startupReads===1) throw Object.assign(Error('transient read failure'),{code:'EIO'});
+     return real.promises.readFile(file,...args);
+   },
+ }}}});
+ const opts={makeBridge:o=>new Bridge(o)};
+ const active=await h.createSession(ss,opts,e.dir);
+ await h.archiveSession(req({id:s.id}),new Res(),ss);
+ restart=true;
+ const restored=new Map();
+ await h.restoreSessions(restored,opts);
+ assert(startupReads===2&&restored.has(active.id)&&!restored.has(s.id),'startup did not preserve the active/archived distinction');
+});
+await check('unarchive is not published before its index commit; cancellation during commit does not undo publication',async()=>{
+ const real=require('node:fs');
+ const shutdown=new AbortController();
+ let onCommit;
+ const {e,h,s,ss}=await create({modules:{'node:fs':{...real,promises:{...real.promises,
+   async rename(from,to){
+     const hook=String(to).endsWith('/archived.json')&&onCommit;
+     if(hook) await hook();
+     return real.promises.rename(from,to);
+   },
+ }}}});
+ await h.archiveSession(req({id:s.id}),new Res(),ss);
+ let entered,release;
+ const started=new Promise(r=>entered=r), gate=new Promise(r=>release=r);
+ onCommit=async()=>{entered();await gate;shutdown.abort();};
+ const result=new Res();
+ const restoring=h.unarchiveSession(req({id:s.id}),result,ss,{makeBridge:o=>new Bridge(o),signal:shutdown.signal});
+ await started;
+ try {
+   assert(!ss.has(s.id)&&(await h.loadArchivedSessions()).has(s.id),'uncommitted restore was visible as active');
+   const competing=new Res(); const version=(await h.loadArchivedSessions()).get(s.id).revision;
+   const request=req({},'/', 'DELETE');request.headers['if-match']=`"${version}"`;
+   await h.deleteArchivedSession(request,competing,ss,s.id,()=>{});
+   assert(competing.statusCode===409,'delete bypassed a restore in progress');
+ } finally {release();await restoring;}
+ assert(result.statusCode===200&&ss.has(s.id)&&!(await h.loadArchivedSessions()).has(s.id),'completed restore did not publish after the commit');
 });
 await check('R14 legacy leaf selection and journal compaction remain compatible',async()=>{
  const e=env(),Store=e.load('src/history/session-store.ts').SessionStore,file=path.join(e.dir,'legacy.jsonl'),s=new Store(file,{create:{cwd:e.dir,sessionId:'aaaaaa'}});const ids=await s.appendMessages([{role:'user',content:'old'},{role:'assistant',content:'answer'},{role:'user',content:'new'}]);

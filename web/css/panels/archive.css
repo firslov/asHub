@@ -19,7 +19,13 @@
 .archive-title { font-size: var(--fs-md); }
 .archive-meta { display: flex; min-width: 0; gap: 8px; font-size: var(--fs-xs); color: var(--text-dim); }
 .archive-date { flex: none; font-variant-numeric: tabular-nums; }
-.archive-restore[aria-disabled="true"] { opacity: .55; cursor: wait; }
+.archive-actions { display: flex; align-items: center; gap: 4px; }
+.archive-actions [hidden] { display: none; }
+.archive-history[aria-disabled="true"] { cursor: default; color: var(--text-dim); }
+.archive-actions .archive-delete { width: 30px; height: 30px; flex: none; }
+.archive-actions [aria-disabled="true"] { opacity: .55; cursor: wait; }
+.archive-actions .archive-delete[aria-disabled="true"]:hover { background: transparent; color: var(--text-dim); }
+#sidebar-action-detail { overflow-wrap: anywhere; }
 .archive-row-error { grid-column: 1 / -1; padding-inline: 4px; color: var(--error); font-size: var(--fs-xs); }
 #archive-preview { overscroll-behavior: contain; overflow-wrap: anywhere; }
 #archive-preview-title { margin: 0; font-size: var(--fs-md); }

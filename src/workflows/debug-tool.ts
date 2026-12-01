@@ -42,9 +42,12 @@ const writeTools = new Set(['write_file', 'edit_file']);
 export const debugFileTools = new Set([...readTools, ...writeTools]);
 
 function debugNodeCommand(root: string) {
-  if (process.platform !== 'darwin' || process.versions.electron || !process.allowedNodeEnvironmentFlags.has('--permission') ||
-    !process.allowedNodeEnvironmentFlags.has('--test-isolation'))
+  if (process.platform !== 'darwin' || process.versions.electron || !process.allowedNodeEnvironmentFlags.has('--permission'))
     throw Error('A verified restricted Node CLI test runtime is not available on this host.');
+  // Node 22 exposes no isolation flag in NODE_OPTIONS but accepts the older
+  // CLI spelling. Never omit the flag: the same argv is probed before use.
+  const isolation = process.allowedNodeEnvironmentFlags.has('--test-isolation')
+    ? '--test-isolation=none' : '--experimental-test-isolation=none';
   const exec = fs.realpathSync(process.execPath);
   const literal = (value: string) => JSON.stringify(value);
   // macOS dyld needs OS cache reads before the process starts. The Node
@@ -61,7 +64,7 @@ function debugNodeCommand(root: string) {
     (deny file-write*) (allow file-write* (literal "/dev/null"))
     (deny file-read-data ${privateRoots.map(name => `(subpath ${literal(name)})`).join(' ')})
     (allow file-read-data (literal ${literal(exec)}) (subpath ${literal(root)}))`;
-  return { argv: ['-p', profile, exec, '--permission', `--allow-fs-read=${root}`, '--no-addons'],
+  return { argv: ['-p', profile, exec, '--permission', `--allow-fs-read=${root}`, '--no-addons', isolation],
     env: { PATH: '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C' } };
 }
 
@@ -71,7 +74,7 @@ export async function preflightRestrictedDebugTests(root: string, signal: AbortS
   const command = debugNodeCommand(root);
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
   return await new Promise(resolve => {
-    const child = spawn('/usr/bin/sandbox-exec', [...command.argv, '--test-isolation=none', '--version'], {
+    const child = spawn('/usr/bin/sandbox-exec', [...command.argv, '--version'], {
       cwd: root, shell: false, env: command.env, stdio: 'ignore',
     });
     const stop = () => { child.kill('SIGKILL'); };
@@ -99,7 +102,7 @@ export async function runRestrictedDebugTests(root: string, tests: readonly stri
   });
   const budget = AbortSignal.any([signal, AbortSignal.timeout(60_000)]);
   return await new Promise<{ passed: boolean; summary: string }>(resolve => {
-    const child = spawn('/usr/bin/sandbox-exec', [...command.argv, '--test', '--test-isolation=none', '--test-reporter=tap', '--', ...approved], {
+    const child = spawn('/usr/bin/sandbox-exec', [...command.argv, '--test', '--test-reporter=tap', '--', ...approved], {
       cwd: root, shell: false, stdio: ['ignore', 'pipe', 'pipe'], env: command.env,
     });
     let output = '', bytes = 0, capped = false, error = false;

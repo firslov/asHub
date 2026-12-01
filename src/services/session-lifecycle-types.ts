@@ -16,6 +16,8 @@ export interface SessionLifecycleOptions {
   hostAccess?: (id: string) => HostAccess;
   collaboration?: CollaborationTasks;
   historyWriterLifecycle?: (id: string) => HistoryWriterLifecycle;
+  /** Explicit unarchive commits the index before publishing the restored session. */
+  beforeRestorePublication?: () => Promise<void>;
 }
 export interface RestoredSession {
   id: string; title?: string; kind?: SessionKind; replay: string[]; startedAt: number;

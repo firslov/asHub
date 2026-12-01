@@ -1,5 +1,6 @@
 import { t } from './i18n.js';
 import { registerPanel } from './panel-manager.js';
+import { confirmSidebarAction } from './sidebar.js';
 
 const app = document.querySelector('.app');
 const panel = document.getElementById('archive-panel');
@@ -24,6 +25,7 @@ let readController, readSeq = 0;
 let composing = false;
 const restoring = new Set();
 const restoreErrors = new Set();
+const deleteErrors = new Map();
 const rows = new Map();
 const isOpen = () => !panel.hidden;
 const normalize = value => String(value ?? '').normalize('NFKC').toLowerCase();
@@ -49,11 +51,27 @@ function createRow(id) {
   const restore = create('button', 'p-btn archive-restore');
   restore.type = 'button';
   restore.addEventListener('click', () => void restoreSession(id));
+  const remove = create('button', 'archive-delete p-icon-btn danger');
+  remove.type = 'button';
+  remove.setAttribute('aria-haspopup', 'dialog');
+  remove.innerHTML = '<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5h11m-7.5 0V3h4v1.5m2 0-.5 8a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1l-.5-8M6.75 7v3.75M9.25 7v3.75"/></svg>';
+  const cleanup = create('button', 'p-btn archive-cleanup');
+  cleanup.type = 'button';
+  cleanup.setAttribute('aria-haspopup', 'dialog');
+  for (const button of [link, restore, remove, cleanup]) {
+    button.addEventListener('keydown', event => {
+      if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+    });
+  }
+  remove.addEventListener('click', () => confirmDelete(id, remove));
+  cleanup.addEventListener('click', () => confirmDelete(id, cleanup));
+  const actions = create('div', 'archive-actions');
+  actions.append(restore, remove, cleanup);
   const error = create('p', 'archive-row-error');
   error.setAttribute('role', 'status');
-  error.id = `archive-restore-error-${id}`;
-  element.append(link, restore, error);
-  return { element, link, title, cwd, date, restore, error };
+  error.id = `archive-row-status-${id}`;
+  element.append(link, actions, error);
+  return { element, link, title, cwd, date, restore, remove, cleanup, error };
 }
 
 function setText(node, text) {
@@ -63,18 +81,19 @@ function setText(node, text) {
 function render() {
   const query = normalize(filter.value).trim();
   const remaining = new Set(snapshot.map(item => item.id));
+  const focused = document.activeElement;
   let focusTarget;
   for (const [id, row] of rows) {
     if (remaining.has(id)) continue;
     // A local or another window's restore can remove the focused row.
     // Leave focus alone if the reader is already elsewhere.
-    const focused = document.activeElement;
-    if (focused === row.link || focused === row.restore) {
+    if (row.element.contains(focused)) {
       focusTarget = nextRowControl(row, remaining, focused === row.restore ? 'restore' : 'link');
     }
     row.element.remove();
     rows.delete(id);
     restoreErrors.delete(id);
+    deleteErrors.delete(id);
   }
   let cursor = list.firstElementChild;
   let visible = 0;
@@ -106,11 +125,25 @@ function render() {
     // Native disabled would discard keyboard focus during the request.
     if (pending) row.restore.setAttribute('aria-disabled', 'true');
     else row.restore.removeAttribute('aria-disabled');
-    const failed = restoreErrors.has(id);
-    row.error.hidden = !failed;
-    setText(row.error, failed ? t('archive.restoreFailed') : '');
-    if (failed) row.restore.setAttribute('aria-describedby', row.error.id);
-    else row.restore.removeAttribute('aria-describedby');
+    row.remove.title = t('archive.delete');
+    row.remove.setAttribute('aria-label', `${row.remove.title}: ${title}`);
+    if (pending) row.remove.setAttribute('aria-disabled', 'true');
+    else row.remove.removeAttribute('aria-disabled');
+    const cleanup = item.pendingDeletion === true;
+    if (cleanup && [row.link, row.restore, row.remove].includes(focused)) focusTarget = row.cleanup;
+    row.restore.hidden = row.remove.hidden = cleanup;
+    row.cleanup.hidden = !cleanup;
+    row.link.tabIndex = cleanup ? -1 : 0;
+    if (cleanup) row.link.setAttribute('aria-disabled', 'true');
+    else row.link.removeAttribute('aria-disabled');
+    setText(row.cleanup, t('archive.deleteRetry'));
+    const note = deleteErrors.get(id) || (cleanup ? 'archive.deletePending' : restoreErrors.has(id) ? 'archive.restoreFailed' : '');
+    row.error.hidden = !note;
+    setText(row.error, note ? t(note) : '');
+    for (const control of [row.restore, row.remove, row.cleanup]) {
+      if (note) control.setAttribute('aria-describedby', row.error.id);
+      else control.removeAttribute('aria-describedby');
+    }
   }
   const notice = loadError ? 'archive.loadFailed'
     : !loaded && readController ? 'archive.loading'
@@ -119,7 +152,13 @@ function render() {
   status.hidden = !notice;
   setText(status, notice ? t(notice) : '');
   if (focusTarget && !historyItem) {
-    (focusTarget.closest('[hidden]') ? filter : focusTarget).focus();
+    const id = focusTarget.closest('li')?.dataset.sessionId;
+    const retry = id ? rows.get(id)?.cleanup : undefined;
+    const usable = node => node && !node.closest('[hidden]') && node.getAttribute('aria-disabled') !== 'true';
+    (usable(focusTarget) ? focusTarget : usable(retry) ? retry : filter).focus();
+  } else if (!historyItem && document.activeElement === document.body && focused instanceof HTMLElement && list.contains(focused)) {
+    // Moving an existing row can blur its control even when it is still visible.
+    (focused.closest('[hidden]') ? filter : focused).focus();
   }
 }
 
@@ -151,6 +190,8 @@ async function readArchive() {
       return true;
     });
     loaded = true;
+    if (historyItem && !snapshot.some(item => item.id === historyItem.id && item.revision === historyItem.revision
+        && !item.pendingDeletion)) exitHistory(document.activeElement === back || preview.contains(document.activeElement));
   } catch {
     if (current()) loadError = true;
   } finally {
@@ -163,8 +204,10 @@ function nextRowControl(row, remaining, control) {
     for (let other = row.element[direction]; other; other = other[direction]) {
       const id = other.dataset.sessionId;
       if (other.hidden || !remaining.has(id) || restoring.has(id)) continue;
-      const candidate = rows.get(id)?.[control];
-      if (candidate) return candidate;
+      const neighbor = rows.get(id);
+      for (const candidate of [neighbor?.[control], neighbor?.cleanup]) {
+        if (candidate && !candidate.hidden && candidate.getAttribute('aria-disabled') !== 'true') return candidate;
+      }
     }
   }
   return filter;
@@ -172,7 +215,7 @@ function nextRowControl(row, remaining, control) {
 
 async function restoreSession(id) {
   const row = rows.get(id);
-  if (!isOpen() || !row || row.element.hidden || restoring.has(id)) return;
+  if (!isOpen() || !row || row.element.hidden || restoring.has(id) || row.restore.hidden) return;
   restoring.add(id);
   restoreErrors.delete(id);
   render();
@@ -196,6 +239,48 @@ async function restoreSession(id) {
   // The normal list and this drawer both re-read on this event. Starting the
   // new GET invalidates any GET that captured the archive before the POST.
   document.dispatchEvent(new CustomEvent('ash:sessions-changed'));
+}
+
+const deleteDeadlineMs = 12000;
+function confirmDelete(id, opener) {
+  const row = rows.get(id);
+  const item = snapshot.find(entry => entry.id === id);
+  if (!isOpen() || historyItem || !row || opener.hidden || row.element.hidden || restoring.has(id) || typeof item?.revision !== 'string') return;
+  const { revision, pendingDeletion } = item;
+  const title = item.title || t('untitled');
+  const next = () => nextRowControl(row, new Set(snapshot.filter(entry => entry.id !== id).map(entry => entry.id)), 'link');
+  const neighbor = next();
+  const fallback = () => {
+    if (!isOpen()) return toggle;
+    const cleanup = rows.get(id)?.cleanup;
+    if (cleanup && !cleanup.closest('[hidden]')) return cleanup;
+    const focus = row.element.isConnected ? next() : neighbor;
+    return focus.isConnected && !focus.closest('[hidden]') && focus.getAttribute('aria-disabled') !== 'true' ? focus : filter;
+  };
+  const fail = key => {
+    if (snapshot.some(entry => entry.id === id)) deleteErrors.set(id, key);
+    if (isOpen()) render();
+    void readArchive();
+  };
+  confirmSidebarAction(opener, list, id, t(pendingDeletion ? 'archive.deleteRetry' : 'projects.deletePermanently'),
+    t(pendingDeletion ? 'archive.deleteRetryConfirm' : 'archive.deleteConfirm'), async () => {
+      if (!isOpen() || historyItem || restoring.has(id) || !snapshot.some(entry => entry.id === id && entry.revision === revision)) {
+        fail('archive.deleteChanged'); return;
+      }
+      const signal = AbortSignal.timeout(deleteDeadlineMs);
+      let response;
+      try {
+        response = await fetch(`/api/sessions/archived/${id}`, { method: 'DELETE', headers: { 'If-Match': `"${revision}"` }, signal });
+      } catch { fail(signal.aborted ? 'archive.deleteUnknown' : 'archive.deleteFailed'); return; }
+      if (!response.ok) {
+        fail([404, 409, 412].includes(response.status) ? 'archive.deleteChanged' : 'archive.deleteFailed');
+        return;
+      }
+      snapshot = snapshot.filter(entry => entry.id !== id);
+      if (isOpen()) render();
+      document.dispatchEvent(new CustomEvent('ash:sessions-changed'));
+      return fallback();
+  }, t('archive.deleteDetail', { title }), fallback);
 }
 
 function setHistoryNotice(key = '') {
@@ -275,7 +360,7 @@ async function readHistory() {
 
 function openHistory(id) {
   const item = snapshot.find(item => item.id === id);
-  if (!isOpen() || historyItem || !item) return;
+  if (!isOpen() || historyItem || !item || item.pendingDeletion) return;
   historyItem = item;
   listScroll = body.scrollTop;
   search.hidden = body.hidden = true;

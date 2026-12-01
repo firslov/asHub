@@ -81,6 +81,7 @@ import { invalidateGlobalSkillsCache } from "agent-sh/skills";
 
 export interface HubOpts {
   enableBrowserPages?: (plugin: string, signal: AbortSignal) => void;
+  onConversationTurnSettled?: (id: string) => void;
   conversationAccess?: (id: string) => ConversationAccess;
   pluginConversation?: (sessionId: string, pluginId: string, entryKeys: readonly string[]) => boolean;
   imageResources?: (id: string) => import("./image-resources.js").ImageResourceAccess;
@@ -252,11 +253,16 @@ const imageResources = new ImageResources(path.join(SESSIONS_DIR, "image-resourc
 const ARCHIVED_PATH = path.join(SESSIONS_DIR, "archived.json");
 const PINNED_PATH = path.join(SESSIONS_DIR, "pinned.json");
 
-async function loadPinnedSessions(): Promise<Set<string>> {
+async function loadPinnedSessions(strict = false): Promise<Set<string>> {
   try {
     const raw = await fs.promises.readFile(PINNED_PATH, "utf-8");
-    return new Set(JSON.parse(raw) as string[]);
-  } catch { return new Set(); }
+    const data = JSON.parse(raw);
+    if (!Array.isArray(data) || data.some(id => typeof id !== 'string')) throw Error('Invalid pinned sessions');
+    return new Set(data);
+  } catch (error) {
+    if (strict && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return new Set();
+  }
 }
 
 async function savePinnedSessions(pinned: Set<string>): Promise<void> {
@@ -267,11 +273,10 @@ async function savePinnedSessions(pinned: Set<string>): Promise<void> {
 }
 
 let pinLock: Promise<void> = Promise.resolve();
-function updatePinnedSessions(update: (pinned: Set<string>) => void): Promise<Set<string>> {
+function updatePinnedSessions(update: (pinned: Set<string>) => void | boolean, strict = false): Promise<Set<string>> {
   const next = pinLock.catch(() => {}).then(async () => {
-    const pinned = await loadPinnedSessions();
-    update(pinned);
-    await savePinnedSessions(pinned);
+    const pinned = await loadPinnedSessions(strict);
+    if (update(pinned) !== false) await savePinnedSessions(pinned);
     return pinned;
   });
   pinLock = next.then(() => {});
@@ -280,22 +285,49 @@ function updatePinnedSessions(update: (pinned: Set<string>) => void): Promise<Se
   return next;
 }
 
-async function loadArchivedSessions(): Promise<Map<string, number>> {
-  try {
-    const raw = await fs.promises.readFile(ARCHIVED_PATH, "utf-8");
-    return new Map(Object.entries(JSON.parse(raw)));
-  } catch { return new Map(); }
+type ArchiveRecord = { archivedAt: number; revision: string; cleanup?: { title: string; cwd: string } };
+type StoredArchive = number | ArchiveRecord;
+function archiveRecord(value: StoredArchive): ArchiveRecord {
+  return typeof value === 'number' ? { archivedAt: value, revision: String(value) } : value;
+}
+
+function parseArchiveIndex(raw: string): Map<string, StoredArchive> {
+  const data: unknown = JSON.parse(raw);
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw Error('Invalid archive index');
+  const records = new Map<string, StoredArchive>();
+  for (const [id, value] of Object.entries(data)) {
+    if (typeof value === 'number' && Number.isFinite(value)) records.set(id, value);
+    else if (value && typeof value === 'object' && Number.isFinite(value.archivedAt)
+        && typeof value.revision === 'string' && (/^[0-9a-f-]{36}$/.test(value.revision) || value.revision === String(value.archivedAt))
+        && (value.cleanup === undefined || (value.cleanup && typeof value.cleanup.title === 'string' && typeof value.cleanup.cwd === 'string'))) records.set(id, value);
+    else throw Error('Invalid archive entry');
+  }
+  return records;
+}
+
+async function loadArchivedSessions(): Promise<Map<string, StoredArchive>> {
+  try { return parseArchiveIndex(await fs.promises.readFile(ARCHIVED_PATH, 'utf-8')); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return new Map();
+    throw error;
+  }
 }
 
 let archiveLock: Promise<void> = Promise.resolve();
-function saveArchivedSession(id: string, at?: number): Promise<void> {
+const pendingArchiveChanges = new Set<string>();
+function saveArchivedSession(id: string, value?: StoredArchive): Promise<void> {
   const next = archiveLock.catch(() => {}).then(async () => {
     await ensureSessionsDir();
     const map = await loadArchivedSessions();
-    if (at !== undefined) map.set(id, at); else map.delete(id);
+    if (value !== undefined) map.set(id, value); else map.delete(id);
     const tmp = ARCHIVED_PATH + ".tmp";
-    await fs.promises.writeFile(tmp, JSON.stringify(Object.fromEntries(map)));
-    await fs.promises.rename(tmp, ARCHIVED_PATH);
+    try {
+      await fs.promises.writeFile(tmp, JSON.stringify(Object.fromEntries(map)));
+      await fs.promises.rename(tmp, ARCHIVED_PATH);
+    } catch (error) {
+      await unlinkIfExists(tmp).catch(() => {});
+      throw error;
+    }
   });
   archiveLock = next;
   return next;
@@ -966,6 +998,7 @@ export function startHub(opts: HubOpts): {
   }) };
   const hostEvents = new HostEvents();
   const sessionService = new SessionService({ events: hostEvents, busy: sessionBusy, thinking: sessionThinkingLevel,
+    onTurnSettled: opts.onConversationTurnSettled,
     projectTaskProfile: kind => opts.projectSessionBackends?.find(backend => backend.kind === kind)?.taskProfile,
     projectTaskAuthorized: (kind, projectId): boolean => {
       const backend = opts.projectSessionBackends?.find(backend => backend.kind === kind);
@@ -974,7 +1007,11 @@ export function startHub(opts: HubOpts): {
   const sessions = sessionService.sessions;
   sessionServices.set(sessions, sessionService);
   const projects = new ProjectService(path.join(SESSIONS_DIR, "projects.json"), {
-    sessions, events: hostEvents, deleteSession: id => deleteSession(sessions, id), expandHome,
+    sessions, events: hostEvents, deleteSession: async id => {
+      await deleteSession(sessions, id);
+      if (readArchiveIndex().has(id)) await saveArchivedSession(id);
+    },
+    sessionChanging: id => pendingArchiveChanges.has(id), expandHome,
   });
   const customSubagents = new CustomSubagentStore(path.join(SESSIONS_DIR, 'custom-subagents'));
   const customProjectFor = (id: string) => {
@@ -1050,21 +1087,21 @@ export function startHub(opts: HubOpts): {
   const sharing = new SharedConversations(path.join(SESSIONS_DIR, 'sharing-grants.json'), access.token, {
     list: resolveCwd => {
       const result = [];
-      for (const [id, archivedAt] of readScopedArchiveIndex()) {
-        const entry = scopedArchiveEntry(sessions, id, archivedAt, resolveCwd);
+      for (const [id, record] of readArchiveIndex()) {
+        const entry = scopedArchiveEntry(sessions, id, record, resolveCwd);
         if (entry) result.push(entry.summary);
       }
       return result;
     },
     read: async (id, resolveCwd) => {
-      const archivedAt = readScopedArchiveIndex().get(id);
-      const before = scopedArchiveEntry(sessions, id, archivedAt, resolveCwd);
+      const record = readArchiveIndex().get(id);
+      const before = scopedArchiveEntry(sessions, id, record, resolveCwd);
       const unavailable = () => Object.assign(new Error('归档未共享或已不存在'), { status: 404 });
       if (!before) throw unavailable();
       const messages = await readArchivedMessages(id);
-      const after = scopedArchiveEntry(sessions, id, readScopedArchiveIndex().get(id), resolveCwd);
+      const after = scopedArchiveEntry(sessions, id, readArchiveIndex().get(id), resolveCwd);
       if (!after || after.realCwd !== before.realCwd || after.summary.cwd !== before.summary.cwd
-          || after.summary.archivedAt !== before.summary.archivedAt) throw unavailable();
+          || after.revision !== before.revision) throw unavailable();
       return messages;
     },
   });
@@ -1468,6 +1505,14 @@ export function startHub(opts: HubOpts): {
     if (req.method === "GET" && url === "/api/sessions/archived") return listArchivedSessions(res);
     const archivedHistory = req.method === "GET" && url.match(/^\/api\/sessions\/archived\/([0-9a-f]{4,32})\/history$/);
     if (archivedHistory) return readArchivedHistory(res, sessions, archivedHistory[1]!);
+    const archivedDelete = req.method === "DELETE" && url.match(/^\/api\/sessions\/archived\/([0-9a-f]{4,32})$/);
+    if (archivedDelete) {
+      const id = archivedDelete[1]!;
+      return deleteArchivedSession(req, res, sessions, id, () => hostEvents.publish('sessions', id), () => {
+        const project = projects.list().find(group => group.sessionIds.includes(id));
+        if (project) projects.update({ action: 'members', id: project.id, remove: [id] }, () => false);
+      });
+    }
     if (req.method === "POST" && url === "/api/sessions/archive") return archiveSession(req, res, sessions);
     if (req.method === "POST" && url === "/api/sessions/unarchive") return unarchiveSession(req, res, sessions, opts);
     if (req.method === "POST" && url === "/api/sessions/unpin") return unpinSession(req, res);
@@ -2271,7 +2316,16 @@ const sessionLifecycle = new SessionLifecycle({
     migrateLegacy: () => migrateLegacySessions(),
     loadFrameSequence: () => loadFrameSeq(),
     loadPersisted: () => loadPersistedSessions(),
-    loadArchived: () => loadArchivedSessions(),
+    async loadArchived() {
+      const records = await loadArchivedSessions().catch(error => {
+        // Cold startup can tolerate one transient read failure, but never
+        // substitute an empty index and accidentally revive archived sessions.
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'EIO' || code === 'EAGAIN' || code === 'EBUSY') return loadArchivedSessions();
+        throw error;
+      });
+      return new Map([...records].map(([id, value]) => [id, archiveRecord(value).archivedAt]));
+    },
     advanceFrameSequence(value, dirty) {
       if (value > frameSeq) { frameSeq = value; if (dirty) _frameSeqDirty = true; }
     },
@@ -2296,7 +2350,7 @@ const sessionLifecycle = new SessionLifecycle({
 
 /** Compatibility entry points; state machines live in independently composed services. */
 async function createSession(
-  sessions: Map<string, Session>, opts: HubOpts, cwd: string,
+  sessions: Map<string, Session>, opts: HubOpts & { beforeRestorePublication?: () => Promise<void> }, cwd: string,
   existing?: RestoredSession, spawnKind: SessionKind = "agent",
   setup?: { instanceId?: string; instructions?: string; model?: string; provider?: string; proxyEnabled?: boolean | null },
   projectWorker?: true,
@@ -2838,67 +2892,119 @@ function listSessions(res: http.ServerResponse, sessions: Map<string, Session>, 
 
 // ── Archived sessions ───────────────────────────────────────────────────
 
-/** Unlike the local catalog, don't report a failed index read as an empty remote archive. */
-function readScopedArchiveIndex(): Map<string, number> {
-  try {
-    const data = JSON.parse(fs.readFileSync(ARCHIVED_PATH, 'utf-8'));
-    if (!data || typeof data !== 'object' || Array.isArray(data)) throw Error('Invalid archive index');
-    return new Map(Object.entries<number>(data));
-  } catch (error) {
+function readArchiveIndex(): Map<string, StoredArchive> {
+  try { return parseArchiveIndex(fs.readFileSync(ARCHIVED_PATH, 'utf-8')); }
+  catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return new Map();
     throw error;
   }
 }
 
-function scopedArchiveEntry(sessions: Map<string, Session>, id: string, archivedAt: number | undefined, resolveCwd: ResolveArchiveCwd) {
-  if (typeof archivedAt !== 'number' || !Number.isFinite(archivedAt) || !/^[0-9a-f]{4,32}$/.test(id)
-      || sessions.has(id) || _pendingDeletes.has(id) || fs.existsSync(path.join(SESSIONS_DIR, `${id}.deleted`))) return null;
+const deletionMarker = (id: string) => path.join(SESSIONS_DIR, `${id}.deleted`);
+function archiveDeletionPending(id: string, record: StoredArchive | undefined): boolean {
+  return (record !== undefined && archiveRecord(record).cleanup !== undefined) || fs.existsSync(deletionMarker(id));
+}
+
+function scopedArchiveEntry(sessions: Map<string, Session>, id: string, record: StoredArchive | undefined, resolveCwd: ResolveArchiveCwd) {
+  if (record === undefined || !/^[0-9a-f]{4,32}$/.test(id) || sessions.has(id)
+      || pendingArchiveChanges.has(id) || _pendingDeletes.has(id) || archiveDeletionPending(id, record)) return null;
+  const { archivedAt, revision } = archiveRecord(record);
   let meta;
   try { meta = JSON.parse(fs.readFileSync(sessionMetaPath(id), 'utf-8')); }
   catch { return null; }
   if (meta?.kind !== 'agent' || typeof meta.cwd !== 'string' || (meta.id !== undefined && meta.id !== id)) return null;
   const realCwd = resolveCwd(meta.cwd);
   if (!realCwd) return null;
-  return { realCwd, summary: {
+  return { realCwd, revision, summary: {
     id, cwd: meta.cwd as string, archivedAt,
     title: (typeof meta.title === 'string' && meta.title) || (typeof meta.firstQuery === 'string' ? meta.firstQuery.slice(0, 80) : ''),
     startedAt: typeof meta.startedAt === 'number' && Number.isFinite(meta.startedAt) ? meta.startedAt : 0,
   } };
 }
 
+function archivedTitle(meta: { title?: unknown; userTitle?: unknown; firstQuery?: unknown } | null): string {
+  return (typeof meta?.title === 'string' && meta.title) || (typeof meta?.userTitle === 'string' && meta.userTitle)
+    || (typeof meta?.firstQuery === 'string' ? meta.firstQuery.slice(0, 80) : '');
+}
+
 async function listArchivedSessions(res: http.ServerResponse): Promise<void> {
   const archived = await loadArchivedSessions();
-  const items: Array<{ id: string; title: string; cwd: string; startedAt: number; archivedAt: number }> = [];
-  for (const [id, archivedAt] of archived) {
-    if (fs.existsSync(path.join(SESSIONS_DIR, `${id}.deleted`))) continue;
-    try {
-      const metaRaw = await fs.promises.readFile(sessionMetaPath(id), "utf-8");
-      const meta = JSON.parse(metaRaw);
-      items.push({
-        id,
-        title: meta.title || meta.firstQuery?.slice(0, 80) || "",
-        cwd: meta.cwd || "",
-        startedAt: meta.startedAt || 0,
-        archivedAt,
-      });
-    } catch { /* meta missing — skip */ }
+  const items = [];
+  for (const [id, record] of archived) {
+    if (!/^[0-9a-f]{4,32}$/.test(id)) continue;
+    const { archivedAt, revision, cleanup } = archiveRecord(record);
+    const version = { archivedAt, revision };
+    const deleting = archiveDeletionPending(id, record);
+    let meta;
+    if (!cleanup) {
+      try { meta = JSON.parse(await fs.promises.readFile(sessionMetaPath(id), 'utf8')); }
+      catch { /* Partial cleanup may already have removed the metadata. */ }
+    }
+    if (deleting) {
+      items.push({ id, ...version, title: cleanup?.title ?? archivedTitle(meta),
+        cwd: cleanup?.cwd ?? (typeof meta?.cwd === 'string' ? meta.cwd : ''), pendingDeletion: true });
+    } else if (meta) {
+      items.push({ id, ...version, title: archivedTitle(meta), cwd: meta?.cwd || '', startedAt: meta?.startedAt || 0 });
+    }
   }
-  res.writeHead(200, { "Content-Type": "application/json" });
+  res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(items));
 }
 
 async function readArchivedHistory(res: http.ServerResponse, sessions: Map<string, Session>, id: string): Promise<void> {
-  const existsInArchive = async () => (await loadArchivedSessions()).has(id)
-    && !sessions.has(id) && !fs.existsSync(path.join(SESSIONS_DIR, `${id}.deleted`));
-  res.setHeader("Cache-Control", "no-store");
-  if (!await existsInArchive()) { res.writeHead(404); res.end(); return; }
+  const revision = () => {
+    const record = readArchiveIndex().get(id);
+    return record !== undefined && !sessions.has(id) && !pendingArchiveChanges.has(id)
+      && !_pendingDeletes.has(id) && !archiveDeletionPending(id, record) ? archiveRecord(record).revision : undefined;
+  };
+  res.setHeader('Cache-Control', 'no-store');
   try {
+    const before = revision();
+    if (!before) { res.writeHead(404); res.end(); return; }
     const messages = await readArchivedMessages(id);
-    if (!await existsInArchive()) { res.writeHead(404); res.end(); return; }
+    if (revision() !== before) { res.writeHead(404); res.end(); return; }
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ messages }));
   } catch {
     res.writeHead(500); res.end();
+  }
+}
+
+async function deleteArchivedSession(
+  req: http.IncomingMessage, res: http.ServerResponse, sessions: Map<string, Session>, id: string, changed: () => void,
+  forgetMemberships: () => void = () => {},
+): Promise<void> {
+  const record = readArchiveIndex().get(id);
+  if (sessions.has(id) || pendingArchiveChanges.has(id) || _pendingDeletes.has(id)) {
+    res.writeHead(409); res.end("Conversation is active or changing"); return;
+  }
+  if (record === undefined) { res.writeHead(404); res.end('Not archived'); return; }
+  // Persisted identity, not wall-clock time, binds the confirmation to this archive.
+  if (req.headers['if-match'] !== `"${archiveRecord(record).revision}"`) {
+    res.writeHead(412); res.end('Archive has changed'); return;
+  }
+  pendingArchiveChanges.add(id);
+  try {
+    if (!archiveRecord(record).cleanup) {
+      const cleanup = { title: '', cwd: '' };
+      try {
+        const meta = JSON.parse(await fs.promises.readFile(sessionMetaPath(id), 'utf8'));
+        cleanup.title = archivedTitle(meta);
+        cleanup.cwd = typeof meta?.cwd === 'string' ? meta.cwd : '';
+      } catch { /* The versioned index is authoritative even if metadata is missing. */ }
+      await saveArchivedSession(id, { ...archiveRecord(record), cleanup });
+    }
+    await deleteSession(sessions, id, false, true);
+    forgetMemberships();
+    await updatePinnedSessions(items => items.delete(id), true);
+    if (Object.hasOwn(readNetworkPolicy().sessions, id)) writeNetworkPolicy(null, id);
+    await saveArchivedSession(id);
+    res.writeHead(204); res.end();
+  } finally {
+    pendingArchiveChanges.delete(id);
+    // A failed cleanup may have committed its tombstone; other windows must
+    // switch to the retry-only row as well.
+    changed();
   }
 }
 
@@ -2964,14 +3070,19 @@ async function archiveSession(
   try { id = (JSON.parse(body) as { id?: string }).id ?? ""; } catch {}
   if (!id || !/^[0-9a-f]{4,32}$/i.test(id)) { res.statusCode = 400; res.end("invalid id"); return; }
 
-  if (sessions.get(id)?._hostOperation || sessions.get(id)?._closing) { res.writeHead(409); res.end("Conversation busy or closing"); return; }
-  await archiveSessionById(sessions, id);
+  if (sessions.get(id)?._hostOperation || sessions.get(id)?._closing || pendingArchiveChanges.has(id)
+      || _pendingDeletes.has(id) || fs.existsSync(deletionMarker(id))) {
+    res.writeHead(409); res.end('Conversation busy or closing'); return;
+  }
+  if (sessions.has(id)) await archiveSessionById(sessions, id);
+  else if (!readArchiveIndex().has(id)) { res.writeHead(404); res.end('Conversation not found'); return; }
   res.writeHead(200, { "Content-Type": "application/json" });
   res.end(JSON.stringify({ ok: true }));
 }
 
 async function archiveSessionById(sessions: Map<string, Session>, id: string): Promise<void> {
   const session = sessions.get(id);
+  if (pendingArchiveChanges.has(id) || _pendingDeletes.has(id) || fs.existsSync(deletionMarker(id))) throw Error('Conversation operation in progress');
   if (session) {
     if (session._closing) throw new Error("session closing");
     session.collaboration?.stopSession(session.id);
@@ -2990,7 +3101,7 @@ async function archiveSessionById(sessions: Map<string, Session>, id: string): P
         await persistReplayFile(id, session.replay);
         if (_writeBufs.get(id)?.frames.length) throw new Error("history could not be saved; archive aborted");
       }
-      await saveArchivedSession(id, Date.now());
+      await saveArchivedSession(id, { archivedAt: Date.now(), revision: randomUUID() });
     } catch (err) {
       session._closing = false;
       const buf = _writeBufs.get(id);
@@ -3020,7 +3131,7 @@ async function archiveSessionById(sessions: Map<string, Session>, id: string): P
     if (lock) { try { await lock; } catch {} }
     if (!_writeBufs.get(id)?.frames.length) { _replayOwners.delete(id); _replayWriters.delete(id); }
   }
-  if (!session) await saveArchivedSession(id, Date.now());
+  if (!session && !readArchiveIndex().has(id)) throw Error('Conversation not found');
 }
 
 async function unarchiveSession(
@@ -3034,37 +3145,24 @@ async function unarchiveSession(
   try { id = (JSON.parse(body) as { id?: string }).id ?? ""; } catch {}
   if (!id || !/^[0-9a-f]{4,32}$/i.test(id)) { res.statusCode = 400; res.end("invalid id"); return; }
 
-  const archived = await loadArchivedSessions();
-  if (fs.existsSync(path.join(SESSIONS_DIR, `${id}.deleted`))) { res.writeHead(409); res.end("session deleted; retry DELETE to finish cleanup"); return; }
-  if (!archived.has(id)) { res.statusCode = 404; res.end("not archived"); return; }
-
-  // Read meta to get cwd, title, and timing
-  let cwd = os.homedir();
-  let startedAt = Date.now();
-  let title: string | undefined;
-  let firstQuery: string | undefined;
-  let restoredMeta: Partial<Session> = {};
+  const record = readArchiveIndex().get(id);
+  if (sessions.has(id) || pendingArchiveChanges.has(id) || _pendingDeletes.has(id) || archiveDeletionPending(id, record)) {
+    res.writeHead(409); res.end('Conversation is active, changing, or deleted'); return;
+  }
+  if (record === undefined) { res.writeHead(404); res.end('Not archived'); return; }
+  pendingArchiveChanges.add(id);
   try {
-    const metaRaw = await fs.promises.readFile(sessionMetaPath(id), "utf-8");
-    const meta = JSON.parse(metaRaw);
-    restoredMeta = meta;
-    cwd = meta.cwd || cwd;
-    startedAt = meta.startedAt || startedAt;
-    title = meta.title || meta.userTitle || undefined;
-    firstQuery = meta.firstQuery || undefined;
-  } catch {}
-
-  if (sessions.has(id) || _pendingDeletes.has(id)) { res.writeHead(409); res.end("session already active or closing"); return; }
-  try {
-    await createSession(sessions, opts, cwd, {
-      ...restoredMeta,
+    // An I/O error must not silently restore a different conversation.
+    const meta = JSON.parse(await fs.promises.readFile(sessionMetaPath(id), 'utf8'));
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta) || typeof meta.cwd !== 'string' || !meta.cwd
+        || (meta.id !== undefined && meta.id !== id)) throw Error('Invalid archived conversation metadata');
+    await createSession(sessions, { ...opts, beforeRestorePublication: () => saveArchivedSession(id) }, meta.cwd, {
+      ...meta,
       id,
-      startedAt,
-      title,
-      firstQuery,
+      startedAt: Number.isFinite(meta.startedAt) ? meta.startedAt : Date.now(),
+      title: archivedTitle(meta) || undefined,
       replay: [],
     });
-    await saveArchivedSession(id);
   } catch (err) {
     const failed = sessions.get(id);
     if (failed) {
@@ -3084,6 +3182,8 @@ async function unarchiveSession(
     res.statusCode = 500;
     res.end("failed to restore session");
     return;
+  } finally {
+    pendingArchiveChanges.delete(id);
   }
   res.writeHead(200, { "Content-Type": "application/json" });
   res.end(JSON.stringify({ ok: true }));
@@ -3315,15 +3415,17 @@ async function listFiles(res: http.ServerResponse, session: Session, subdir?: st
 
 const detachSseSubscription = new WeakMap<http.ServerResponse, (session: Session) => void>();
 
-async function deleteSession(sessions: Map<string, Session>, id: string, approvedOperation = false): Promise<void> {
-  if (sessions.get(id)?._hostOperation && !approvedOperation) throw new Error("Conversation operation in progress");
+async function deleteSession(sessions: Map<string, Session>, id: string, approvedOperation = false, ownsArchiveChange = false): Promise<void> {
+  const existing = sessions.get(id);
+  if ((existing?._hostOperation && !approvedOperation) || (existing?._closing && !existing._deletingFiles)
+      || (pendingArchiveChanges.has(id) && !ownsArchiveChange)) throw new Error('Conversation operation in progress');
   let pending = _pendingDeletes.get(id);
   if (!pending) {
     pending = (async () => {
       // Persist intent before closing anything. Errors keep DELETE retryable,
       // while this marker excludes residual files from restoration.
       await ensureSessionsDir();
-      await fs.promises.writeFile(path.join(SESSIONS_DIR, `${id}.deleted`), "deleted\n");
+      if (!fs.existsSync(deletionMarker(id))) await fs.promises.writeFile(deletionMarker(id), 'deleted\n');
       _deletedIds.add(id);
       const session = sessions.get(id);
       const storeWrites = session?.store?.seal();

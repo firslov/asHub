@@ -386,23 +386,44 @@ app.whenReady().then(async () => {
     })()`);
     await wait(`${group}.querySelector('.project-chat.current')`);
   }
+  const setSidebarWidth = async width => {
+    await js(`document.querySelector('.app').style.setProperty('--sidebar-w', '${width}px')`);
+    // --sidebar-w is the target, not the current width while the app grid animates.
+    await wait(`Math.abs(document.querySelector('.sidebar').getBoundingClientRect().width - ${width}) < 0.05`);
+  };
   for (const theme of ['light', 'dark']) {
-    const fits = await js(`(() => {
-      document.documentElement.dataset.theme = ${JSON.stringify(theme)};
-      document.querySelector('.app').style.setProperty('--sidebar-w','145px');
-      const list = document.querySelector('#projects'), group = ${group};
-      const header = group.querySelector('.project-toggle'), title = group.querySelector('.project-name');
-      const controls = group.querySelector('.project-heading .project-more');
-      const row = group.querySelector('.project-chat');
-      const style = getComputedStyle(group.querySelector('.project-details'));
-      return list.scrollWidth <= list.clientWidth + 1 && title.clientWidth >= 46 &&
-        header.getBoundingClientRect().right < controls.getBoundingClientRect().left &&
-        row.querySelector('.project-chat-name').clientWidth >= 48 && style.borderInlineStartWidth === '1px';
-    })()`);
-    assert(fits, `project title, row and fixed controls must fit at 145px in ${theme}`);
+    await js(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}; document.fonts.ready.then(() => true)`);
+    await setSidebarWidth(145);
+    for (const gutter of [null, 17]) {
+      // Exercise a classic scrollbar even if the test host uses overlay scrollbars.
+      const css = gutter === null ? null : await win.webContents.insertCSS(
+        `#projects { scrollbar-width: auto; scrollbar-color: auto; overflow-y: scroll; }
+         #projects::-webkit-scrollbar { width: ${gutter}px; }`);
+      try {
+        const layout = await js(`(() => {
+          const list = document.querySelector('#projects'), group = ${group};
+          const header = group.querySelector('.project-toggle'), title = group.querySelector('.project-name');
+          const controls = group.querySelector('.project-heading .project-more');
+          const row = group.querySelector('.project-chat');
+          const rowControls = row.closest('.project-chat-row').querySelector('.project-more');
+          const style = getComputedStyle(group.querySelector('.project-details'));
+          const bounds = n => n.getBoundingClientRect();
+          return { client: list.clientWidth, scroll: list.scrollWidth, gutter: list.offsetWidth - list.clientWidth,
+            title: title.clientWidth, row: row.querySelector('.project-chat-name').clientWidth,
+            headingGap: bounds(controls).left - bounds(header).right, rowGap: bounds(rowControls).left - bounds(row).right,
+            headingControl: bounds(controls).width, rowControl: bounds(rowControls).width, border: style.borderInlineStartWidth };
+        })()`);
+        if (gutter !== null) assert.equal(layout.gutter, gutter, 'fixture must reserve a real scrollbar gutter');
+        assert(layout.scroll <= layout.client + 1 && layout.title >= 46 && layout.row >= 48 &&
+          layout.headingGap > 0 && layout.rowGap > 0 && layout.headingControl >= 24 && layout.rowControl >= 24 &&
+          layout.border === '1px', `project title, row and fixed controls must fit at 145px in ${theme} (${gutter ?? 'native'} scrollbar): ${JSON.stringify(layout)}`);
+      } finally {
+        if (css !== null) await win.webContents.removeInsertedCSS(css);
+      }
+    }
     if (process.env.ASHUB_PROJECT_SIDEBAR_PREVIEW_DIR) {
+      await setSidebarWidth(256);
       const bounds = await js(`(async () => {
-        document.querySelector('.app').style.setProperty('--sidebar-w','256px');
         document.querySelector('#projects').scrollTop = 0;
         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
         await Promise.allSettled(document.querySelector('.sidebar').getAnimations({subtree:true})

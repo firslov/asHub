@@ -214,6 +214,14 @@
   .project-toggle { gap:3px; padding-inline-start:4px; }
   .project-details { margin-inline-start:9px; padding-inline-start:4px; }
 }
+/* At the minimum sidebar width, reclaim space from gaps and indentation
+   rather than from action targets when the scrollbar consumes layout width. */
+@container (max-width: 160px) {
+  #projects { padding-inline:2px; }
+  .project-toggle { gap:1px; padding-inline:1px; }
+  .project-details { margin-inline-start:6px; padding-inline-start:2px; }
+  .project-chat { gap:5px; padding-inline:5px; }
+}
 @media (pointer:coarse) {
   #projects { --project-action-size:36px; }
   .project-toggle, .project-chat, .project-other-toggle { min-height:36px; }

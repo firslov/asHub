@@ -359,19 +359,17 @@ app.whenReady().then(async () => {
       // the same layout pass, without waiting for a ResizeObserver callback.
       await resize(1360);
       await until(() => js(`document.querySelector('.main').clientWidth === 1360 - 480 - 52`), 'compact rail workspace at the docking boundary');
-      // Keyboard opening is covered above. Keep the layout-only assertion in
-      // one renderer turn so unrelated native input cannot interrupt it.
+      // The assertions above cover rendered geometry and keyboard focus.
+      // Here, check the CSS decision itself before any observer could run.
       const rail = await js(`(async () => {
         const { setConfigOpen } = await import('/js/config-panel.js');
         const drawer = document.querySelector('#config-overlay');
         const labels = document.querySelector('#rail-labels-toggle');
         const terminal = document.querySelector('.live-wrap .terminal');
-        const workspace = document.querySelector('.main');
         const measure = () => {
-          const width = workspace.clientWidth;
-          return { width, reserve: width - terminal.getBoundingClientRect().width,
-            railWidth: labels.closest('#toolbar').offsetWidth, hidden: drawer.hidden,
-            cssReserve: getComputedStyle(terminal).getPropertyValue('--drawer-reserve').trim() };
+          const style = getComputedStyle(terminal.closest('.live-wrap'));
+          return { railWidth: labels.closest('#toolbar').offsetWidth, hidden: drawer.hidden,
+            cssReserve: style.getPropertyValue('--drawer-reserve').trim() };
         };
         void setConfigOpen(true);
         try {
@@ -382,9 +380,10 @@ app.whenReady().then(async () => {
           return { docked, overlaid, redocked: measure() };
         } finally { void setConfigOpen(false); }
       })()`);
-      assert(!rail.docked.hidden && rail.docked.railWidth === 52 && rail.docked.reserve >= 370 &&
-        !rail.overlaid.hidden && rail.overlaid.railWidth === 160 && rail.overlaid.reserve < 2 &&
-        !rail.redocked.hidden && rail.redocked.railWidth === 52 && rail.redocked.reserve >= 370, JSON.stringify(rail));
+      assert(!rail.docked.hidden && rail.docked.railWidth === 52 && rail.docked.cssReserve !== '0px' &&
+        !rail.overlaid.hidden && rail.overlaid.railWidth === 160 && rail.overlaid.cssReserve === '0px' &&
+        !rail.redocked.hidden && rail.redocked.railWidth === 52 && rail.redocked.cssReserve === rail.docked.cssReserve,
+      JSON.stringify(rail));
       await resize(1440);
       await js(`document.querySelector('#sidebar-resize').dispatchEvent(new MouseEvent('dblclick'));`);
       assert.equal(await js(`document.querySelector('#sidebar-resize').getAttribute('aria-valuenow')`), '260');

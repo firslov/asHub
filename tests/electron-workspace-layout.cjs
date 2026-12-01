@@ -332,11 +332,22 @@ app.whenReady().then(async () => {
         const closed = await terminalWidth();
         await js(`document.querySelector('#config-toggle').focus()`);
         keyboard('Enter');
-        await until(() => js(`!document.querySelector('#config-overlay').hidden`), 'Settings opens by keyboard');
-        assert.equal(await js('document.activeElement.id'), 'config-close');
-        const opened = await terminalWidth();
-        if (width < 1440) assert(Math.abs(opened - closed) < 2, `Settings overlays instead of crushing chat at ${width}: ${closed} -> ${opened}`);
-        else assert(opened >= 360 && closed - opened >= 370, `Settings docks at ${width}: ${closed} -> ${opened}`);
+        let layout;
+        await until(async () => {
+          layout = await js(`(() => {
+            const drawer = document.querySelector('#config-overlay');
+            const terminal = document.querySelector('.live-wrap .terminal');
+            const style = getComputedStyle(terminal);
+            return { hidden: drawer.hidden, focus: document.activeElement.id,
+              width: terminal.getBoundingClientRect().width, workspace: terminal.closest('.main').clientWidth,
+              reserve: style.getPropertyValue('--drawer-reserve').trim(), marginRight: style.marginRight };
+          })()`);
+          if (layout.hidden || layout.focus !== 'config-close') return false;
+          return width < 1440 ? Math.abs(layout.width - closed) < 2
+            : layout.width >= 360 && closed - layout.width >= 370;
+        }, `Settings opens by keyboard and ${width < 1440 ? 'overlays' : 'docks'} at ${width}`).catch(err => {
+          throw Error(`${err.message}; before=${closed}; after=${JSON.stringify(layout)}`);
+        });
         assert(await js(`(()=>{const r=document.querySelector('#config-overlay').getBoundingClientRect();return r.left>=0 && r.right<=innerWidth;})()`));
         if (width === 960 || width === 1440) await capture('settings-' + width + '-dark');
         if (width === 960) await js(`document.querySelector('#config-close').click()`);

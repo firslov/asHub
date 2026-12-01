@@ -1,13 +1,14 @@
 import { effect, signal } from '../vendor/signals-core.js';
 import { conversationEntries } from './extensions/entry-state.js';
 import { hydrateImages } from './stream/reply.js';
-import { resetActivity, disposeActivity, activityEvent, beginActivityFrame } from "./stream/activity.js";
+import { resetActivity, disposeActivity, activityEvent, beginActivityFrame, mergeActivityAtReplayBoundary } from "./stream/activity.js";
 import { handlers, onReplayDone, hidePageLoader, seedSessionInfo, REPLAY_FLUSH_DELAY } from "./sse.js";
 import { registerSession, unregisterSession, subscribeSession, unsubscribeSession, resyncSession, sessionProjectWorker } from "./session-manager.js";
 import { compactReasoning } from "./stream/compact.js";
 import { forceScrollBottom } from "./stream/scroll.js";
 import { hideUsage } from "./stream/renderers.js";
 import { discardPendingThinking } from "./stream/thinking.js";
+import { createLiveOutputState } from "./stream/live-output.js";
 
 import { STATE_DEFAULTS } from "./state.js";
 import { t, lang, scanI18n } from "./i18n.js";
@@ -143,7 +144,7 @@ class SessionView extends HTMLElement {
     this.reply = { current: null, text: "", pendingChunkRender: false, liveSegment: false };
     this.thinking = { el: null, block: null };
     this.toolGroup = { current: null };
-    this.liveOutput = { lastRow: null, output: null, completed: new Set() };
+    this.liveOutput = createLiveOutputState();
     this.shellBlock = { current: null };
     this._subagent = null;
     this._subagentBlock = null;
@@ -236,7 +237,7 @@ class SessionView extends HTMLElement {
     this.reply = { current: null, text: "", pendingChunkRender: false, liveSegment: false };
     this.thinking = { el: null, block: null };
     this.toolGroup = { current: null };
-    this.liveOutput = { lastRow: null, output: null, completed: new Set() };
+    this.liveOutput = createLiveOutputState();
     this.shellBlock = { current: null };
     this._subagent = null;
     this._subagentBlock = null;
@@ -358,13 +359,20 @@ class SessionView extends HTMLElement {
       // A newer replay (or session close) superseded this insert — abandon it.
       if (token !== this._replayInsertToken || !streamEl?.isConnected) return;
       const batch = document.createDocumentFragment();
-      while (batch.childNodes.length < BATCH && frag.firstChild) {
-        batch.appendChild(frag.firstChild);
+      let queueTail = false;
+      while (frag.firstChild && (queueTail || batch.childNodes.length < BATCH)) {
+        const node = frag.firstChild;
+        // Pending submissions live at the end of the stream. Mount that tail
+        // together: live queue events look in the replay fragment until the
+        // drain ends, and must never see half of the queue or a split pair.
+        queueTail ||= node.matches?.('.agent-box.pending, .turn-sep:has(+ .agent-box.pending)') ?? false;
+        batch.appendChild(node);
       }
       if (batch.childNodes.length > 0) {
         const imageRoots = Array.from(batch.children);
         streamEl.appendChild(batch);
         for (const root of imageRoots) hydrateImages(this, [], root);
+        if (imageRoots.length) mergeActivityAtReplayBoundary(imageRoots[0]);
       }
       if (frag.firstChild) {
         const schedule = typeof requestIdleCallback === "function"

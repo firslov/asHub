@@ -99,6 +99,114 @@ async function checkStartup(spec) {
   } finally { await hub.shutdown(); }
 }
 
+// Stage synthetic failures outside the workspace; the child uses real Hub and AshBridge.
+async function checkIntegrationFailures() {
+  const assert = (await import('node:assert/strict')).default;
+  const { once } = await import('node:events');
+  const { desktopConversationBackends } = await import('./dist/integrations.js');
+  const { startHub } = await import('./dist/hub.js');
+  const { AshBridge } = await import('./dist/bridges/ash.js');
+  const fetchLocal = globalThis.fetch;
+  globalThis.fetch = async () => assert.fail('Integration fixtures must not call providers');
+  const backends = await desktopConversationBackends(() => assert.fail('Unexpected proxy lookup'));
+  let live;
+  const hub = startHub({ host: '127.0.0.1', port: 0, webRoot: './web', conversationBackends: backends, makeBridge: opts => (live = new AshBridge(opts)) });
+  try {
+    await once(hub.server, 'listening');
+    const request = (route, method = 'GET', body) => fetchLocal(`http://127.0.0.1:${hub.server.address().port}${route}`, {
+      method, signal: AbortSignal.timeout(5000), headers: { Authorization: 'Bearer optional-integration-fixture', 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const read = async route => {
+      const r = await request(route);
+      assert.equal(r.status, 200, `${route}: ${await r.clone().text()}`);
+      return r.json();
+    };
+    const catalog = async () => new Map((await read('/api/plugins')).plugins.map(p => [p.id, p]));
+    const scan = await catalog();
+    assert(scan.has('builtin:agent'));
+    assert.equal(scan.get('builtin:integration:broken-json').enabled, false);
+    assert.equal(scan.get('builtin:integration:broken-json').compatibilityError, 'plugins.integrationManifestError');
+    assert.equal(scan.get('builtin:provider:bad-models').compatibilityError, 'plugins.integrationManifestError');
+    assert.equal(scan.get('builtin:integration:missing-entry').compatibilityError, 'plugins.integrationManifestError');
+    assert.equal(scan.get('builtin:integration:broken-desktop').compatibilityError, 'plugins.integrationStartupError');
+    assert.equal(scan.get('builtin:integration:invalid-desktop').compatibilityError, 'plugins.integrationStartupError');
+    // Warm the server catalog before triggering any provider initialization.
+    // A failed attempt at the affected provider must not silently select another.
+    const listed = async () => (await read('/api/models')).providers.map(p => p.name);
+    assert((await listed()).includes('broken-startup'));
+    const selected = new AshBridge({ cwd: process.env.AGENT_SH_HOME, provider: 'broken-startup', model: 'fixture-bad' });
+    try { await assert.rejects(selected.ready(), /failed to load/i); } finally { selected.close(); }
+    const providers = await listed();
+    assert(providers.includes('alternate'));
+    assert(providers.includes('good-provider'));
+    for (const provider of ['bad-models', 'broken-import', 'broken-startup']) {
+      assert(!providers.includes(provider), 'settings may not re-enable a failed integration');
+      assert.equal((await request(`/api/models/${provider}`)).status, 404);
+    }
+    const normal = await request('/sessions', 'POST', { cwd: process.env.AGENT_SH_HOME });
+    assert.equal(normal.status, 200, await normal.clone().text());
+    const { models } = await live.getModels();
+    assert(models.some(m => m.provider === 'alternate' && m.model === 'fixture-alt'));
+    assert(models.some(m => m.provider === 'good-provider' && m.model === 'fixture-good'), 'a healthy sibling after the failures must still load');
+    assert(!models.some(m => ['bad-models', 'broken-import', 'broken-startup'].includes(m.provider)));
+    const updated = await catalog();
+    for (const provider of ['broken-import', 'broken-startup']) {
+      assert.equal(updated.get(`builtin:provider:${provider}`).compatibilityError, 'plugins.integrationStartupError');
+    }
+    assert(!updated.get('builtin:provider:good-provider').compatibilityError);
+    assert.equal((await read('/sessions')).length, 1);
+    assert.equal((await read('/api/config')).anyProviderConfigured, true);
+    const disabled = await request('/api/plugins', 'PUT', { id: 'builtin:provider:broken-startup', enabled: false });
+    assert.equal(disabled.status, 200);
+    assert.equal((await catalog()).get('builtin:provider:broken-startup').enabled, false);
+  } finally { await hub.shutdown(); }
+}
+
+test('one damaged optional integration cannot take down the plugin catalog or unrelated providers', async t => {
+  const project = path.resolve(import.meta.dirname, '..');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ashub-integration-failures-'));
+  const home = path.join(root, 'home');
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.mkdir(home);
+  await fs.symlink(path.join(project, 'node_modules'), path.join(root, 'node_modules'), 'junction');
+  await fs.writeFile(path.join(root, 'package.json'), '{"type":"module"}');
+  await fs.cp(path.join(project, 'dist'), path.join(root, 'dist'), { recursive: true });
+  const marker = 'FIXTURE_NOT_FOR_LOGS';
+  const install = async (id, descriptor, source) => {
+    const dir = path.join(root, 'dist/builtin-plugins', id);
+    await fs.mkdir(path.join(dir, 'assets'), { recursive: true });
+    await fs.writeFile(path.join(dir, 'assets/integration.json'), typeof descriptor === 'string' ? descriptor : JSON.stringify({ name: id, description: 'Fixture', ...descriptor }));
+    if (source) await fs.writeFile(path.join(dir, 'integration.js'), source);
+  };
+  const model = id => ({ provider: { id, models: [{ id: 'fixture-bad' }] } });
+  const boom = `throw new Error('${marker}');`;
+  await Promise.all([
+    install('broken-json', `{ invalid=${marker}`, boom),
+    install('bad-models', { provider: { id: 'bad-models', models: [null] } }, boom),
+    install('missing-entry', { desktop: true }),
+    install('broken-desktop', { desktop: true }, `export function createBackend() { ${boom} }`),
+    install('invalid-desktop', { desktop: true }, 'export function createBackend() {}'),
+    install('broken-import', model('broken-import'), boom),
+    install('broken-startup', model('broken-startup'), `export function createProvider() { ${boom} }`),
+    install('good-provider', { provider: { id: 'good-provider', models: [{ id: 'fixture-good' }] } },
+      `export function createProvider(p) { return { id:p.id, models:p.models, baseURL:'https://good.invalid/v1', apiKey:'fixture' }; }`),
+  ]);
+  const providers = Object.fromEntries(['alternate', 'bad-models', 'broken-import', 'broken-startup'].map(id => [id, {
+    baseURL: 'https://fixture.invalid/v1', apiKey: 'fixture', models: [id === 'alternate' ? 'fixture-alt' : 'fixture-bad'],
+  }]));
+  await fs.writeFile(path.join(home, 'settings.json'), JSON.stringify({ defaultProvider: 'alternate', disabledBuiltins: ['codex-provider'],
+    providers, [setting]: ['broken-json', 'google-gemini', 'google-antigravity'],
+  }));
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) if (/KEY|TOKEN|OPENAI_BASE_URL/i.test(key)) delete env[key];
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e', `await (${checkIntegrationFailures.toString()})();`], {
+    cwd: root, env: { ...env, HOME: home, USERPROFILE: home, AGENT_SH_HOME: home, ASHUB_ACCESS_TOKEN: 'optional-integration-fixture' }, timeout: 20000, encoding: 'utf8',
+  });
+  assert.equal(run.status, 0, run.error?.message ?? run.stderr);
+  assert(!run.stderr.includes(marker));
+  assert.equal((run.stderr.match(/broken-startup: startup failed/g) ?? []).length, 1);
+});
+
 const coldFixtures = [
   { name: 'Gemini settings key only', settings: { providers: { gemini: { apiKey: 'fixture-key' } } } },
   { name: 'Gemini keys.json key only', keys: { gemini: 'fixture-key' } },

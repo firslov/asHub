@@ -124,6 +124,11 @@ app.whenReady().then(async()=>{
   assert.equal(await win.webContents.executeJavaScript('decisions.length'),3,'persistent desktop consent needs explicit confirmation');
   await clickGrant();
   assert.deepEqual(await win.webContents.executeJavaScript('decisions.at(-1)'),{requestId:'desktop-app',outcome:'approved',sessionId:'source',sessionWide:true});
+  await win.webContents.executeJavaScript(`showRequest({requestId:'scoped-write',kind:'file-write',manualOnly:true,
+    title:'Write report',expiresAt:Date.now()+30000,metadata:{filePath:'reports/review.md'}})`);
+  assert(await win.webContents.executeJavaScript(`(()=>{const c=document.querySelector('[data-request-id="scoped-write"]');
+    return !!c.querySelector('.approve') && !!c.querySelector('.deny') && !c.querySelector('.approve-all');})()`),
+    'a scoped file write can be approved only once');
   if (fs.existsSync(path.join(root,'remote/public/index.html'))) {
   await win.loadURL(base+'/remote/');
   await win.webContents.executeJavaScript(`user='fixture';device='desktop';session='source';$('auth').hidden=true;$('workspace').hidden=false;frame({meta:{name:'permission:request'},payload:${JSON.stringify(payload)}})`);

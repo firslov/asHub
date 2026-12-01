@@ -80,20 +80,50 @@ function createBrowserPages({
 }) {
   const activations = new Map();
   const pages = new Map(),
+    operations = new Map(),
     mounted = new Map(),
+    layouts = new Map(),
     configured = new WeakSet();
-  const detach = (win) => {
+  function unmount(win) {
     const page = mounted.get(win);
     if (!page) return;
     mounted.delete(win);
     if (!win.isDestroyed()) win.contentView.removeChildView(page.view);
-  };
+    return page;
+  }
+  function restore(page) {
+    if (!page || pages.get(page.id) !== page) return;
+    for (const [win, layout] of layouts) {
+      if (layout.page === page && !win.isDestroyed() && win.isVisible() && !mounted.has(win)) {
+        attach(win, page, layout.box);
+        return;
+      }
+    }
+  }
+  function detach(win) {
+    layouts.delete(win);
+    restore(unmount(win));
+  }
   const status = (id) => {
     const p = pages.get(id);
     if (!p) return null;
     const history = p.contents.navigationHistory;
-    return { pageId: p.contents.id, origin: p.origin, manual: p.manual, back: history.canGoBack(), forward: history.canGoForward() };
+    return { pageId: p.contents.id, origin: p.origin, manual: p.manual, collapsed: p.collapsed, keepOpen: p.keepOpen,
+      back: history.canGoBack(), forward: history.canGoForward() };
   };
+  function setCollapsed(p, collapsed) {
+    if (p.collapsed === collapsed) return;
+    p.collapsed = collapsed;
+    if (collapsed) {
+      // Detach immediately in every window; a delayed layout message must not remount it.
+      for (const [win, layout] of layouts) if (layout.page === p) layouts.delete(win);
+      for (const [win, page] of mounted) if (page === p) unmount(win);
+    }
+    notify(p.id);
+  }
+  function turnSettled(id) {
+    (operations.get(id) ?? pages.get(id)?.owner)?.turnSettled();
+  }
   function remove(p) {
     if (!p || pages.get(p.id) !== p) return;
     p.download?.cancel();
@@ -102,11 +132,12 @@ function createBrowserPages({
     p.revision++;
     p.refs.clear();
     p.daily.clear();
-    for (const [win, page] of mounted) if (page === p) detach(win);
+    for (const [win, layout] of layouts) if (layout.page === p) layouts.delete(win);
+    for (const [win, page] of mounted) if (page === p) unmount(win);
     if (!p.contents.isDestroyed()) p.contents.close({ waitForBeforeUnload: false });
     notify(p.id);
   }
-  function create(id, origin, owner) {
+  function create(id, origin, owner, keepOpen) {
     if (pages.size >= 8) throw Error('Close an unused browser pane before opening another.');
     const partition =
       'persist:ashub-browser-' +
@@ -142,6 +173,8 @@ function createBrowserPages({
       view,
       contents,
       manual: false,
+      collapsed: false,
+      keepOpen,
       uploads: [],
       download: null,
       downloadNeedsReset: false,
@@ -202,7 +235,7 @@ function createBrowserPages({
   const trackedWindows = new WeakSet();
   function mount(win, id, bounds) {
     const p = pages.get(id);
-    if (!p || !bounds || win.isDestroyed()) {
+    if (!p || p.collapsed || !bounds || win.isDestroyed()) {
       detach(win);
       return;
     }
@@ -214,17 +247,6 @@ function createBrowserPages({
         if ((event.isMainFrame ?? isMainFrame) && !(event.isSameDocument ?? inPlace)) detach(win);
       });
     }
-    // A session can be present in more than one asHub window. Only one owns its native view.
-    for (const [other, page] of mounted)
-      if (other !== win && page === p) {
-        if (!win.isFocused() && other.isVisible()) return;
-        detach(other);
-      }
-    if (mounted.get(win) !== p) {
-      detach(win);
-      win.contentView.addChildView(p.view);
-      mounted.set(win, p);
-    }
     const zoom = win.webContents.getZoomFactor();
     const box = Object.fromEntries(
       ['x', 'y', 'width', 'height'].map((k) => [k, Math.round(bounds[k] * zoom)]),
@@ -232,6 +254,28 @@ function createBrowserPages({
     if (!Object.values(box).every(Number.isFinite) || box.width < 1 || box.height < 1) {
       detach(win);
       return;
+    }
+    // Remember valid layouts even when the window cannot take ownership yet.
+    // Withdrawing a layout is distinct from losing the shared native view.
+    layouts.set(win, { page: p, box });
+    const previous = mounted.get(win);
+    if (previous && previous !== p) unmount(win);
+    for (const [other, page] of mounted) {
+      if (other === win || page !== p) continue;
+      if (!win.isFocused() && other.isVisible()) {
+        restore(previous);
+        return;
+      }
+      unmount(other);
+      break;
+    }
+    attach(win, p, box);
+    if (previous !== p) restore(previous);
+  }
+  function attach(win, p, box) {
+    if (mounted.get(win) !== p) {
+      win.contentView.addChildView(p.view);
+      mounted.set(win, p);
     }
     p.view.setBounds(box);
     if (p.viewport === 'virtual') {
@@ -246,6 +290,18 @@ function createBrowserPages({
       p.owner.close();
       return;
     }
+    if (action === 'expand') {
+      setCollapsed(p, false);
+      return;
+    }
+    if (action === 'keep-open') {
+      if (!p.collapsed) {
+        p.keepOpen = !p.keepOpen;
+        notify(id);
+      }
+      return;
+    }
+    if (p.collapsed) return;
     if (action === 'back' || action === 'forward') {
       const history = p.contents.navigationHistory;
       if (action === 'back' ? !history.canGoBack() : !history.canGoForward()) return;
@@ -280,6 +336,12 @@ function createBrowserPages({
   function bind(id, plugin, approve, cwd) {
     let pending;
     let disposed = false;
+    let used = false;
+    let collapseAfterOperation = false;
+    const collapseIfIdle = () => {
+      const p = pages.get(id);
+      if (p?.owner === owner && !p.manual && !p.keepOpen) setCollapsed(p, true);
+    };
     const owner = {
       plugin,
       available() {
@@ -290,8 +352,16 @@ function createBrowserPages({
       },
       close() {
         owner.cancel();
+        used = collapseAfterOperation = false;
         const p = pages.get(id);
         if (p?.owner === owner) remove(p);
+      },
+      turnSettled() {
+        if (!used) return;
+        used = false;
+        // The browser operation owns approval, download confirmation and cleanup.
+        if (pending) collapseAfterOperation = true;
+        else collapseIfIdle();
       },
       async run(request, signal) {
         if (!request || typeof request !== 'object') throw Error('Invalid browser request.');
@@ -330,8 +400,13 @@ function createBrowserPages({
           let p = pages.get(id);
           if (p && p.owner !== owner) throw Error('Browser belongs to another activation.');
           if (p?.manual) throw Error('Manual control is active. Return control in the browser pane.');
-          if (req.op === 'open') {
-            const url = publicURL(req.url);
+          const url = req.op === 'open' ? publicURL(req.url) : null;
+          if (!url && !p) throw Error('Open a browser page first.');
+          if (!url && !['observe', 'click', 'fill', 'write', 'upload', 'download'].includes(req.op)) throw Error('Unsupported browser operation.');
+          operations.set(id, owner);
+          used = true;
+          if (p) setCollapsed(p, false);
+          if (url) {
             if (
               !p ||
               p.origin !== url.origin ||
@@ -349,8 +424,9 @@ function createBrowserPages({
             }
             if (pages.get(id) !== p) throw Error('Browser was replaced.');
             if (!p || p.origin !== url.origin || p.downloadNeedsReset) {
+              const keepOpen = p?.keepOpen ?? false;
               remove(p);
-              p = create(id, url.origin, owner);
+              p = create(id, url.origin, owner, keepOpen);
             }
             p.lastOpen = url.href;
             // Reopening the same URL refreshes its current state for recurring tasks.
@@ -399,7 +475,6 @@ function createBrowserPages({
               active.removeEventListener('abort', abort);
             }
           }
-          if (!p) throw Error('Open a browser page first.');
           const revision = p.revision;
           const check = () => {
             active.throwIfAborted();
@@ -414,8 +489,7 @@ function createBrowserPages({
           };
           check();
           if (req.op === 'open' || req.op === 'observe')
-            return await snapshot(p, check, req.references !== false);
-          if (!['click', 'fill', 'write', 'upload', 'download'].includes(req.op)) throw Error('Unsupported browser operation.');
+            return await snapshot(p, check, active, req.references !== false);
           if (req.op === 'download' && p.downloadNeedsReset)
             throw Error('The previous download may still produce additional files. Reopen this page with browser_open before another download; unsaved page edits will be lost.');
           const writing = req.op === 'fill' || req.op === 'write';
@@ -428,10 +502,10 @@ function createBrowserPages({
             throw Error('Field value exceeds the allowed length.');
           if (req.daily && req.op !== 'click') throw Error('Recurring grants are only supported for ordinary clicks.');
           if (req.op === 'upload' && p.uploads.length >= 32) throw Error('Close and reopen the page before uploading more files.');
-          const action = req.op === 'download' ? 'click' : req.op === 'write' ? (req.editor === true ? 'editor' : 'fill') : req.op;
+          const action = req.op === 'download' ? 'click' : req.op === 'write' && req.editor === true ? 'editor' : req.op;
           const daily = req.daily === true;
           let download;
-          const target = await resolveTarget(p, req.ref, check, daily);
+          const target = await resolveTarget(p, req.ref, check, active, daily);
           try {
             const info = await target.call(action, value, null);
             check();
@@ -538,10 +612,15 @@ function createBrowserPages({
             return { status: 'performed' };
           } finally {
             download?.cancel();
-            await target.release();
+            target.release();
           }
         } finally {
           if (pending === controller) pending = undefined;
+          if (operations.get(id) === owner) operations.delete(id);
+          if (collapseAfterOperation) {
+            collapseAfterOperation = false;
+            collapseIfIdle();
+          }
         }
       },
     };
@@ -558,6 +637,7 @@ function createBrowserPages({
     enable,
     bind,
     status,
+    turnSettled,
     mount,
     detach,
     control,

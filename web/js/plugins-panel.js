@@ -139,7 +139,7 @@ function render(plugins, restorable = []) {
       if (plugin.enabled === false) summary.textContent = `${t('plugins.disabled')} · ${summary.textContent}`;
       if (plugin.restartRequired) summary.textContent = `${t('plugins.restartRequired')} · ${summary.textContent}`;
     }
-    if (plugin.compatibilityError) summary.textContent = plugin.compatibilityError;
+    if (plugin.compatibilityError) summary.textContent = plugin.builtin ? t(plugin.compatibilityError) : plugin.compatibilityError;
     if (plugin.bundled) {
       const hasSummary = scoped ? !!summary.textContent : sessions.length || plugin.compatibilityError;
       summary.textContent = hasSummary ? `${t('plugins.includedSource')} · ${summary.textContent}` : t('plugins.includedSource');

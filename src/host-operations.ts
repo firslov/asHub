@@ -8,6 +8,8 @@ export interface ApprovalPreview { manualOnly?: boolean; title: string; descript
 export type Approve = (preview: ApprovalPreview, signal?: AbortSignal) => Promise<boolean>;
 export interface HostAccess {
   catalog(signal?: AbortSignal): Promise<unknown>;
+  /** Current source/membership only, without synchronizing or enumerating providers. */
+  workflowScope?(signal?: AbortSignal): unknown;
   execute(request: unknown, approve: Approve, signal?: AbortSignal): Promise<unknown>;
 }
 export interface Operation { type: string; input: Record<string, unknown> }

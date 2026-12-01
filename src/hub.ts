@@ -24,6 +24,7 @@ import { createHostAccess } from "./services/host-service.js";
 import { createConversationAccess } from "./services/conversation-service.js";
 import { SessionService } from "./services/session-service.js";
 import { ProjectService } from "./services/project-service.js";
+import { projectWorkerGrant } from "./services/project-worker-policy.js";
 import { HostEvents } from "./services/host-events.js";
 import { handleHostQuery, HOST_CAPABILITIES } from "./transport/host-http.js";
 import { PluginInstaller, MAX_PLUGIN_ZIP } from './plugin-installer.js';
@@ -46,13 +47,14 @@ import { ImageResources } from "./image-resources.js";
  * AcpBridge, or anything else conforming to ./bridges/types.ts).
  */
 import { ProjectStore } from "./projects.js";
+import { CUSTOM_SUBAGENT_TOOLS, CustomSubagentError, CustomSubagentStore, customWriteTargetAllowed, prepareCustomWriteGrant } from "./custom-subagents.js";
 import type { ConversationAccess } from "./bridges/types.js";
 import { SharedConversations, type ArchivedMessage, type ResolveArchiveCwd } from './extensions/shared-conversations.js';
 import { DeviceMigrationConflict, legacyMobileFeature, loadLegacyMobile, migrateDeviceInterconnect } from './remote/migration.js';
 import type { MobileAccessExtension } from "./remote/extension.js";
 import type { RemoteSecretStore } from "./remote/connector.js";
 import { DEEPSEEK_MODELS } from "./providers/deepseek.js";
-import { BackendUnavailable, allowsProvider, initializeIntegrations, integrationProviders, optionalProvider, reservedProvider, setIntegrationEnabled, INTEGRATIONS_DISABLED, type ConversationBackend, type ProjectWorkerBackend } from './integrations.js';
+import { BackendUnavailable, allowsProvider, initializeIntegrations, integrationAvailabilityRevision, integrationProviders, optionalProvider, reservedProvider, setIntegrationEnabled, INTEGRATIONS_DISABLED, type ConversationBackend, type ProjectWorkerBackend } from './integrations.js';
 import { codexCatalogVersion, codexStatus } from "./providers/codex.js";
 import * as http from "node:http";
 import { settingsValidationError } from "./config-validation.js";
@@ -79,6 +81,7 @@ import { invalidateGlobalSkillsCache } from "agent-sh/skills";
 
 export interface HubOpts {
   enableBrowserPages?: (plugin: string, signal: AbortSignal) => void;
+  onConversationTurnSettled?: (id: string) => void;
   conversationAccess?: (id: string) => ConversationAccess;
   pluginConversation?: (sessionId: string, pluginId: string, entryKeys: readonly string[]) => boolean;
   imageResources?: (id: string) => import("./image-resources.js").ImageResourceAccess;
@@ -250,11 +253,16 @@ const imageResources = new ImageResources(path.join(SESSIONS_DIR, "image-resourc
 const ARCHIVED_PATH = path.join(SESSIONS_DIR, "archived.json");
 const PINNED_PATH = path.join(SESSIONS_DIR, "pinned.json");
 
-async function loadPinnedSessions(): Promise<Set<string>> {
+async function loadPinnedSessions(strict = false): Promise<Set<string>> {
   try {
     const raw = await fs.promises.readFile(PINNED_PATH, "utf-8");
-    return new Set(JSON.parse(raw) as string[]);
-  } catch { return new Set(); }
+    const data = JSON.parse(raw);
+    if (!Array.isArray(data) || data.some(id => typeof id !== 'string')) throw Error('Invalid pinned sessions');
+    return new Set(data);
+  } catch (error) {
+    if (strict && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return new Set();
+  }
 }
 
 async function savePinnedSessions(pinned: Set<string>): Promise<void> {
@@ -265,11 +273,10 @@ async function savePinnedSessions(pinned: Set<string>): Promise<void> {
 }
 
 let pinLock: Promise<void> = Promise.resolve();
-function updatePinnedSessions(update: (pinned: Set<string>) => void): Promise<Set<string>> {
+function updatePinnedSessions(update: (pinned: Set<string>) => void | boolean, strict = false): Promise<Set<string>> {
   const next = pinLock.catch(() => {}).then(async () => {
-    const pinned = await loadPinnedSessions();
-    update(pinned);
-    await savePinnedSessions(pinned);
+    const pinned = await loadPinnedSessions(strict);
+    if (update(pinned) !== false) await savePinnedSessions(pinned);
     return pinned;
   });
   pinLock = next.then(() => {});
@@ -278,22 +285,49 @@ function updatePinnedSessions(update: (pinned: Set<string>) => void): Promise<Se
   return next;
 }
 
-async function loadArchivedSessions(): Promise<Map<string, number>> {
-  try {
-    const raw = await fs.promises.readFile(ARCHIVED_PATH, "utf-8");
-    return new Map(Object.entries(JSON.parse(raw)));
-  } catch { return new Map(); }
+type ArchiveRecord = { archivedAt: number; revision: string; cleanup?: { title: string; cwd: string } };
+type StoredArchive = number | ArchiveRecord;
+function archiveRecord(value: StoredArchive): ArchiveRecord {
+  return typeof value === 'number' ? { archivedAt: value, revision: String(value) } : value;
+}
+
+function parseArchiveIndex(raw: string): Map<string, StoredArchive> {
+  const data: unknown = JSON.parse(raw);
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw Error('Invalid archive index');
+  const records = new Map<string, StoredArchive>();
+  for (const [id, value] of Object.entries(data)) {
+    if (typeof value === 'number' && Number.isFinite(value)) records.set(id, value);
+    else if (value && typeof value === 'object' && Number.isFinite(value.archivedAt)
+        && typeof value.revision === 'string' && (/^[0-9a-f-]{36}$/.test(value.revision) || value.revision === String(value.archivedAt))
+        && (value.cleanup === undefined || (value.cleanup && typeof value.cleanup.title === 'string' && typeof value.cleanup.cwd === 'string'))) records.set(id, value);
+    else throw Error('Invalid archive entry');
+  }
+  return records;
+}
+
+async function loadArchivedSessions(): Promise<Map<string, StoredArchive>> {
+  try { return parseArchiveIndex(await fs.promises.readFile(ARCHIVED_PATH, 'utf-8')); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return new Map();
+    throw error;
+  }
 }
 
 let archiveLock: Promise<void> = Promise.resolve();
-function saveArchivedSession(id: string, at?: number): Promise<void> {
+const pendingArchiveChanges = new Set<string>();
+function saveArchivedSession(id: string, value?: StoredArchive): Promise<void> {
   const next = archiveLock.catch(() => {}).then(async () => {
     await ensureSessionsDir();
     const map = await loadArchivedSessions();
-    if (at !== undefined) map.set(id, at); else map.delete(id);
+    if (value !== undefined) map.set(id, value); else map.delete(id);
     const tmp = ARCHIVED_PATH + ".tmp";
-    await fs.promises.writeFile(tmp, JSON.stringify(Object.fromEntries(map)));
-    await fs.promises.rename(tmp, ARCHIVED_PATH);
+    try {
+      await fs.promises.writeFile(tmp, JSON.stringify(Object.fromEntries(map)));
+      await fs.promises.rename(tmp, ARCHIVED_PATH);
+    } catch (error) {
+      await unlinkIfExists(tmp).catch(() => {});
+      throw error;
+    }
   });
   archiveLock = next;
   return next;
@@ -938,7 +972,20 @@ export function startHub(opts: HubOpts): {
       const kind = bridgeOpts.kind ?? 'agent';
       const unavailable = backendUnavailable({ ...bridgeOpts, kind }, opts);
       if (unavailable) throw new BackendUnavailable(unavailable);
-      return (chatBackends.get(kind)?.makeBridge ?? makeBridge)(bridgeOpts);
+      const id = bridgeOpts.sessionId;
+      return (chatBackends.get(kind)?.makeBridge ?? makeBridge)({ ...bridgeOpts,
+        customSubagents: kind === 'agent' && !bridgeOpts.projectWorker && id ? () => {
+          const project = customProjectFor(id);
+          return project ? { projectId: project.id, profiles: customSubagents.read(project.id).profiles.map(({ generated: _generated, writeGrant: _grant, ...profile }) => profile) } : undefined;
+        } : undefined,
+        saveGeneratedSubagent: kind === 'agent' && !bridgeOpts.projectWorker && id ? (draft, approve, signal, writePaths) => saveGeneratedSubagent(id, draft, approve, signal, writePaths) : undefined,
+        customSubagentWriteAllowed: kind === 'agent' && !bridgeOpts.projectWorker && id ? (projectId, roleId, target) => {
+          const project = customProjectFor(id);
+          if (project?.id !== projectId || !project.cwd) return false;
+          const grant = customSubagents.read(projectId).profiles.find(p => p.id === roleId)?.writeGrant;
+          return !!grant && customWriteTargetAllowed(grant, project.cwd, target, path.dirname(SESSIONS_DIR));
+        } : undefined,
+      });
     }, signal: lifecycle.signal, historyWriterLifecycle: id => ({
     shutdownSignal: historyShutdown.signal,
     onRecoveryRequired: () => { historiesRequiringRecovery.add(id); },
@@ -951,12 +998,61 @@ export function startHub(opts: HubOpts): {
   }) };
   const hostEvents = new HostEvents();
   const sessionService = new SessionService({ events: hostEvents, busy: sessionBusy, thinking: sessionThinkingLevel,
-    projectTaskProfile: kind => opts.projectSessionBackends?.find(backend => backend.kind === kind)?.taskProfile });
+    onTurnSettled: opts.onConversationTurnSettled,
+    projectTaskProfile: kind => opts.projectSessionBackends?.find(backend => backend.kind === kind)?.taskProfile,
+    projectTaskAuthorized: (kind, projectId): boolean => {
+      const backend = opts.projectSessionBackends?.find(backend => backend.kind === kind);
+      return !!backend && !!projectWorkerGrant(projects, projectId, backend);
+    } });
   const sessions = sessionService.sessions;
   sessionServices.set(sessions, sessionService);
   const projects = new ProjectService(path.join(SESSIONS_DIR, "projects.json"), {
-    sessions, events: hostEvents, deleteSession: id => deleteSession(sessions, id), expandHome,
+    sessions, events: hostEvents, deleteSession: async id => {
+      await deleteSession(sessions, id);
+      if (readArchiveIndex().has(id)) await saveArchivedSession(id);
+    },
+    sessionChanging: id => pendingArchiveChanges.has(id), expandHome,
   });
+  const customSubagents = new CustomSubagentStore(path.join(SESSIONS_DIR, 'custom-subagents'));
+  const customProjectFor = (id: string) => {
+    const s = sessions.get(id);
+    if (lifecycle.signal.aborted || projects.isDeleting() || s?.kind !== 'agent' || s.projectWorker || s._closed || s._closing || s._hostOperation) return undefined;
+    return projects.list().find(project => project.sessionIds.includes(id));
+  };
+  const saveGeneratedSubagent = async (id: string, draft: unknown, approve: import('./host-operations.js').Approve, signal: AbortSignal, writePaths?: unknown) => {
+    const guard = AbortSignal.any([signal, lifecycle.signal]);
+    guard.throwIfAborted();
+    const session = sessions.get(id), bridge = session?.bridge;
+    const project = customProjectFor(id);
+    if (!session || !bridge || !project) throw new CustomSubagentError('An active project conversation is required', 409);
+    const privateDir = path.dirname(SESSIONS_DIR);
+    const grant = writePaths === undefined ? undefined : prepareCustomWriteGrant(writePaths, project.cwd ?? '', privateDir);
+    const prepared = customSubagents.prepareGenerated(project.id, draft, grant);
+    const profile = prepared.profile;
+    if (await approve({ manualOnly: true, scope: 'once', title: '保存自定义子代理 / Save custom subagent',
+      description: grant ? '批准后，此角色写入下列文件不再逐次确认，直至撤销或修改角色；不会立即运行。 / This role can write the listed files without further prompts until revoked or edited. It will not run now.'
+        : '仅保存角色，不启动子代理或授予权限。 / Save this role without running it or granting permissions.',
+      items: [{ title: '保存自定义子代理 / Save custom subagent', fields: [
+        { label: '名称 / Name', value: profile.name }, { label: '项目 / Project', value: project.name },
+        { label: '说明 / Description', value: profile.description },
+        { label: '可用工具 / Tools', value: profile.tools.join(', ') || '无 / None' },
+        { label: '最大迭代 / Max iterations', value: String(profile.maxIterations) },
+        { label: 'Token 预算 / Token budget', value: String(profile.budgetTokens) },
+        ...(grant ? [{ label: '项目目录 / Project directory', value: grant.root },
+          { label: '预授权写入文件 / Preapproved write files', value: grant.paths.join('\n') }] : []),
+        { label: '角色指令 / Instructions', value: profile.systemPrompt },
+      ] }],
+    }, guard) !== true) return undefined;
+    guard.throwIfAborted();
+    const current = customProjectFor(id);
+    if (sessions.get(id) !== session || session.bridge !== bridge || current?.id !== project.id || current.name !== project.name ||
+        (grant && !grant.paths.every(file => customWriteTargetAllowed(grant, current.cwd ?? '', path.join(grant.root, file), privateDir))))
+      throw new CustomSubagentError('Project or conversation changed. No role was saved.', 409);
+    // The comparison against the previewed revision and the commit are synchronous.
+    const saved = prepared.commit().profiles.at(-1)!;
+    hostEvents.publish('projects', project.id);
+    return saved;
+  };
   // Establish a durable lower bound before future conversation messages arrive.
   try { projects.observeNameHistory(); }
   catch { console.warn('[hub] Could not initialize project name history.'); }
@@ -991,21 +1087,21 @@ export function startHub(opts: HubOpts): {
   const sharing = new SharedConversations(path.join(SESSIONS_DIR, 'sharing-grants.json'), access.token, {
     list: resolveCwd => {
       const result = [];
-      for (const [id, archivedAt] of readScopedArchiveIndex()) {
-        const entry = scopedArchiveEntry(sessions, id, archivedAt, resolveCwd);
+      for (const [id, record] of readArchiveIndex()) {
+        const entry = scopedArchiveEntry(sessions, id, record, resolveCwd);
         if (entry) result.push(entry.summary);
       }
       return result;
     },
     read: async (id, resolveCwd) => {
-      const archivedAt = readScopedArchiveIndex().get(id);
-      const before = scopedArchiveEntry(sessions, id, archivedAt, resolveCwd);
+      const record = readArchiveIndex().get(id);
+      const before = scopedArchiveEntry(sessions, id, record, resolveCwd);
       const unavailable = () => Object.assign(new Error('归档未共享或已不存在'), { status: 404 });
       if (!before) throw unavailable();
       const messages = await readArchivedMessages(id);
-      const after = scopedArchiveEntry(sessions, id, readScopedArchiveIndex().get(id), resolveCwd);
+      const after = scopedArchiveEntry(sessions, id, readArchiveIndex().get(id), resolveCwd);
       if (!after || after.realCwd !== before.realCwd || after.summary.cwd !== before.summary.cwd
-          || after.summary.archivedAt !== before.summary.archivedAt) throw unavailable();
+          || after.revision !== before.revision) throw unavailable();
       return messages;
     },
   });
@@ -1054,6 +1150,14 @@ export function startHub(opts: HubOpts): {
       const session = sessions.get(id);
       return session && session.kind === 'agent' && !session._closed && !session._closing
         ? { title: session.title, binding: JSON.stringify([session.id, session.cwd]), projectId: projects.list().find(p => p.sessionIds.includes(id))?.id } : undefined;
+    },
+    reviewTarget: (id, projectId) => {
+      const s = sessions.get(id);
+      const group = projects.list().find(p => p.id === projectId && p.sessionIds.includes(id));
+      const backend = s?.projectWorker && opts.projectSessionBackends?.find(b => b.kind === s.kind);
+      const grant = group && backend && projectWorkerGrant(projects, projectId, backend);
+      if (!s || !group || !backend || !grant || s._closing || s._closed || s.backendUnavailable) return;
+      return { title: s.title, binding: JSON.stringify([s.id, s.cwd, group.cwd, backend.id, grant]) };
     },
     busy: id => { const s = sessions.get(id); return !s || sessionBusy(s) || !!s._hostOperation; },
     async dispatch(d, before, settled) {
@@ -1179,6 +1283,16 @@ export function startHub(opts: HubOpts): {
           } })} : {}),
           activities: pluginActivities.bind(id, context.signal),
           collaboration: Object.freeze({
+            ...(manifest.id === 'ashub-project-management' ? { async dispatchInlineReview({ grantId, owner, projectId, recipientId, requestKey, message, before }: {
+              grantId: string; owner: string; projectId: string; recipientId: string; requestKey: string; message: string; before(): void;
+            }) {
+              const signal = context.signal;
+              const validate = () => extensionMessages.assertInlineReview(id, grantId, owner, projectId, { recipientId, requestKey, message }, signal);
+              validate();
+              const access = opts.conversationAccess!(owner);
+              await access.send(recipientId, message, signal, requestKey, { admit: () => { validate(); before(); }, externalSend: validate });
+              return access.dispatchReceipt!({ requestKey }, signal);
+            } } : {}),
             snapshot: (owner: string) => {
               context.signal.throwIfAborted();
               const project = projects.list().find(p => p.sessionIds.includes(owner));
@@ -1383,9 +1497,22 @@ export function startHub(opts: HubOpts): {
     }
     if (req.method === "GET" && url.startsWith("/api/models")) return getModels(req, res, sessions);
     if (req.method === "GET" && url === "/sessions") return listSessions(res, sessions, projects);
+    const customSubagentRoute = url.match(/^\/api\/sessions\/([0-9a-f]{4,32})\/sa-custom$/);
+    if (customSubagentRoute) {
+      const id = customSubagentRoute[1]!;
+      return customSubagentEndpoint(req, res, customSubagents, () => customProjectFor(id)?.id, projectId => hostEvents.publish('projects', projectId));
+    }
     if (req.method === "GET" && url === "/api/sessions/archived") return listArchivedSessions(res);
     const archivedHistory = req.method === "GET" && url.match(/^\/api\/sessions\/archived\/([0-9a-f]{4,32})\/history$/);
     if (archivedHistory) return readArchivedHistory(res, sessions, archivedHistory[1]!);
+    const archivedDelete = req.method === "DELETE" && url.match(/^\/api\/sessions\/archived\/([0-9a-f]{4,32})$/);
+    if (archivedDelete) {
+      const id = archivedDelete[1]!;
+      return deleteArchivedSession(req, res, sessions, id, () => hostEvents.publish('sessions', id), () => {
+        const project = projects.list().find(group => group.sessionIds.includes(id));
+        if (project) projects.update({ action: 'members', id: project.id, remove: [id] }, () => false);
+      });
+    }
     if (req.method === "POST" && url === "/api/sessions/archive") return archiveSession(req, res, sessions);
     if (req.method === "POST" && url === "/api/sessions/unarchive") return unarchiveSession(req, res, sessions, opts);
     if (req.method === "POST" && url === "/api/sessions/unpin") return unpinSession(req, res);
@@ -1739,6 +1866,7 @@ let _serverModelCache: {
 const SERVER_MODEL_CACHE_TTL = 30_000; // 30 seconds
 let _serverModelGeneration = 0;
 let _codexModelStatus = "";
+let _modelIntegrationRevision = 0;
 
 function scheduleOpenRouterRefresh(sessions: Map<string, Session>): void {
   const generation = _serverModelGeneration;
@@ -1772,8 +1900,10 @@ async function getModels(
 ): Promise<void> {
   const raw = req.url!.split("/api/models")[1] ?? "";
   const status = codexCatalogVersion();
-  if (status !== _codexModelStatus) {
+  const integrationRevision = integrationAvailabilityRevision();
+  if (status !== _codexModelStatus || integrationRevision !== _modelIntegrationRevision) {
     _codexModelStatus = status;
+    _modelIntegrationRevision = integrationRevision;
     invalidateServerModelCache();
   }
   const single = raw.startsWith("/") ? raw.slice(1).split("?")[0] : "";
@@ -1817,7 +1947,7 @@ async function getModels(
     }
 
     // Do not return or cache a catalog read before the latest invalidation.
-    if (generation !== _serverModelGeneration) return getModels(req, res, sessions);
+    if (generation !== _serverModelGeneration || integrationRevision !== integrationAvailabilityRevision()) return getModels(req, res, sessions);
 
     const byName = new Map(bridgeModels);
     const settingsProviders = new Set([...listAllProviders().map(({ id }) => id), ...integrationProviders().map(({id}) => id)]);
@@ -2186,7 +2316,16 @@ const sessionLifecycle = new SessionLifecycle({
     migrateLegacy: () => migrateLegacySessions(),
     loadFrameSequence: () => loadFrameSeq(),
     loadPersisted: () => loadPersistedSessions(),
-    loadArchived: () => loadArchivedSessions(),
+    async loadArchived() {
+      const records = await loadArchivedSessions().catch(error => {
+        // Cold startup can tolerate one transient read failure, but never
+        // substitute an empty index and accidentally revive archived sessions.
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'EIO' || code === 'EAGAIN' || code === 'EBUSY') return loadArchivedSessions();
+        throw error;
+      });
+      return new Map([...records].map(([id, value]) => [id, archiveRecord(value).archivedAt]));
+    },
     advanceFrameSequence(value, dirty) {
       if (value > frameSeq) { frameSeq = value; if (dirty) _frameSeqDirty = true; }
     },
@@ -2211,7 +2350,7 @@ const sessionLifecycle = new SessionLifecycle({
 
 /** Compatibility entry points; state machines live in independently composed services. */
 async function createSession(
-  sessions: Map<string, Session>, opts: HubOpts, cwd: string,
+  sessions: Map<string, Session>, opts: HubOpts & { beforeRestorePublication?: () => Promise<void> }, cwd: string,
   existing?: RestoredSession, spawnKind: SessionKind = "agent",
   setup?: { instanceId?: string; instructions?: string; model?: string; provider?: string; proxyEnabled?: boolean | null },
   projectWorker?: true,
@@ -2753,67 +2892,119 @@ function listSessions(res: http.ServerResponse, sessions: Map<string, Session>, 
 
 // ── Archived sessions ───────────────────────────────────────────────────
 
-/** Unlike the local catalog, don't report a failed index read as an empty remote archive. */
-function readScopedArchiveIndex(): Map<string, number> {
-  try {
-    const data = JSON.parse(fs.readFileSync(ARCHIVED_PATH, 'utf-8'));
-    if (!data || typeof data !== 'object' || Array.isArray(data)) throw Error('Invalid archive index');
-    return new Map(Object.entries<number>(data));
-  } catch (error) {
+function readArchiveIndex(): Map<string, StoredArchive> {
+  try { return parseArchiveIndex(fs.readFileSync(ARCHIVED_PATH, 'utf-8')); }
+  catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return new Map();
     throw error;
   }
 }
 
-function scopedArchiveEntry(sessions: Map<string, Session>, id: string, archivedAt: number | undefined, resolveCwd: ResolveArchiveCwd) {
-  if (typeof archivedAt !== 'number' || !Number.isFinite(archivedAt) || !/^[0-9a-f]{4,32}$/.test(id)
-      || sessions.has(id) || _pendingDeletes.has(id) || fs.existsSync(path.join(SESSIONS_DIR, `${id}.deleted`))) return null;
+const deletionMarker = (id: string) => path.join(SESSIONS_DIR, `${id}.deleted`);
+function archiveDeletionPending(id: string, record: StoredArchive | undefined): boolean {
+  return (record !== undefined && archiveRecord(record).cleanup !== undefined) || fs.existsSync(deletionMarker(id));
+}
+
+function scopedArchiveEntry(sessions: Map<string, Session>, id: string, record: StoredArchive | undefined, resolveCwd: ResolveArchiveCwd) {
+  if (record === undefined || !/^[0-9a-f]{4,32}$/.test(id) || sessions.has(id)
+      || pendingArchiveChanges.has(id) || _pendingDeletes.has(id) || archiveDeletionPending(id, record)) return null;
+  const { archivedAt, revision } = archiveRecord(record);
   let meta;
   try { meta = JSON.parse(fs.readFileSync(sessionMetaPath(id), 'utf-8')); }
   catch { return null; }
   if (meta?.kind !== 'agent' || typeof meta.cwd !== 'string' || (meta.id !== undefined && meta.id !== id)) return null;
   const realCwd = resolveCwd(meta.cwd);
   if (!realCwd) return null;
-  return { realCwd, summary: {
+  return { realCwd, revision, summary: {
     id, cwd: meta.cwd as string, archivedAt,
     title: (typeof meta.title === 'string' && meta.title) || (typeof meta.firstQuery === 'string' ? meta.firstQuery.slice(0, 80) : ''),
     startedAt: typeof meta.startedAt === 'number' && Number.isFinite(meta.startedAt) ? meta.startedAt : 0,
   } };
 }
 
+function archivedTitle(meta: { title?: unknown; userTitle?: unknown; firstQuery?: unknown } | null): string {
+  return (typeof meta?.title === 'string' && meta.title) || (typeof meta?.userTitle === 'string' && meta.userTitle)
+    || (typeof meta?.firstQuery === 'string' ? meta.firstQuery.slice(0, 80) : '');
+}
+
 async function listArchivedSessions(res: http.ServerResponse): Promise<void> {
   const archived = await loadArchivedSessions();
-  const items: Array<{ id: string; title: string; cwd: string; startedAt: number; archivedAt: number }> = [];
-  for (const [id, archivedAt] of archived) {
-    if (fs.existsSync(path.join(SESSIONS_DIR, `${id}.deleted`))) continue;
-    try {
-      const metaRaw = await fs.promises.readFile(sessionMetaPath(id), "utf-8");
-      const meta = JSON.parse(metaRaw);
-      items.push({
-        id,
-        title: meta.title || meta.firstQuery?.slice(0, 80) || "",
-        cwd: meta.cwd || "",
-        startedAt: meta.startedAt || 0,
-        archivedAt,
-      });
-    } catch { /* meta missing — skip */ }
+  const items = [];
+  for (const [id, record] of archived) {
+    if (!/^[0-9a-f]{4,32}$/.test(id)) continue;
+    const { archivedAt, revision, cleanup } = archiveRecord(record);
+    const version = { archivedAt, revision };
+    const deleting = archiveDeletionPending(id, record);
+    let meta;
+    if (!cleanup) {
+      try { meta = JSON.parse(await fs.promises.readFile(sessionMetaPath(id), 'utf8')); }
+      catch { /* Partial cleanup may already have removed the metadata. */ }
+    }
+    if (deleting) {
+      items.push({ id, ...version, title: cleanup?.title ?? archivedTitle(meta),
+        cwd: cleanup?.cwd ?? (typeof meta?.cwd === 'string' ? meta.cwd : ''), pendingDeletion: true });
+    } else if (meta) {
+      items.push({ id, ...version, title: archivedTitle(meta), cwd: meta?.cwd || '', startedAt: meta?.startedAt || 0 });
+    }
   }
-  res.writeHead(200, { "Content-Type": "application/json" });
+  res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(items));
 }
 
 async function readArchivedHistory(res: http.ServerResponse, sessions: Map<string, Session>, id: string): Promise<void> {
-  const existsInArchive = async () => (await loadArchivedSessions()).has(id)
-    && !sessions.has(id) && !fs.existsSync(path.join(SESSIONS_DIR, `${id}.deleted`));
-  res.setHeader("Cache-Control", "no-store");
-  if (!await existsInArchive()) { res.writeHead(404); res.end(); return; }
+  const revision = () => {
+    const record = readArchiveIndex().get(id);
+    return record !== undefined && !sessions.has(id) && !pendingArchiveChanges.has(id)
+      && !_pendingDeletes.has(id) && !archiveDeletionPending(id, record) ? archiveRecord(record).revision : undefined;
+  };
+  res.setHeader('Cache-Control', 'no-store');
   try {
+    const before = revision();
+    if (!before) { res.writeHead(404); res.end(); return; }
     const messages = await readArchivedMessages(id);
-    if (!await existsInArchive()) { res.writeHead(404); res.end(); return; }
+    if (revision() !== before) { res.writeHead(404); res.end(); return; }
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ messages }));
   } catch {
     res.writeHead(500); res.end();
+  }
+}
+
+async function deleteArchivedSession(
+  req: http.IncomingMessage, res: http.ServerResponse, sessions: Map<string, Session>, id: string, changed: () => void,
+  forgetMemberships: () => void = () => {},
+): Promise<void> {
+  const record = readArchiveIndex().get(id);
+  if (sessions.has(id) || pendingArchiveChanges.has(id) || _pendingDeletes.has(id)) {
+    res.writeHead(409); res.end("Conversation is active or changing"); return;
+  }
+  if (record === undefined) { res.writeHead(404); res.end('Not archived'); return; }
+  // Persisted identity, not wall-clock time, binds the confirmation to this archive.
+  if (req.headers['if-match'] !== `"${archiveRecord(record).revision}"`) {
+    res.writeHead(412); res.end('Archive has changed'); return;
+  }
+  pendingArchiveChanges.add(id);
+  try {
+    if (!archiveRecord(record).cleanup) {
+      const cleanup = { title: '', cwd: '' };
+      try {
+        const meta = JSON.parse(await fs.promises.readFile(sessionMetaPath(id), 'utf8'));
+        cleanup.title = archivedTitle(meta);
+        cleanup.cwd = typeof meta?.cwd === 'string' ? meta.cwd : '';
+      } catch { /* The versioned index is authoritative even if metadata is missing. */ }
+      await saveArchivedSession(id, { ...archiveRecord(record), cleanup });
+    }
+    await deleteSession(sessions, id, false, true);
+    forgetMemberships();
+    await updatePinnedSessions(items => items.delete(id), true);
+    if (Object.hasOwn(readNetworkPolicy().sessions, id)) writeNetworkPolicy(null, id);
+    await saveArchivedSession(id);
+    res.writeHead(204); res.end();
+  } finally {
+    pendingArchiveChanges.delete(id);
+    // A failed cleanup may have committed its tombstone; other windows must
+    // switch to the retry-only row as well.
+    changed();
   }
 }
 
@@ -2879,14 +3070,19 @@ async function archiveSession(
   try { id = (JSON.parse(body) as { id?: string }).id ?? ""; } catch {}
   if (!id || !/^[0-9a-f]{4,32}$/i.test(id)) { res.statusCode = 400; res.end("invalid id"); return; }
 
-  if (sessions.get(id)?._hostOperation || sessions.get(id)?._closing) { res.writeHead(409); res.end("Conversation busy or closing"); return; }
-  await archiveSessionById(sessions, id);
+  if (sessions.get(id)?._hostOperation || sessions.get(id)?._closing || pendingArchiveChanges.has(id)
+      || _pendingDeletes.has(id) || fs.existsSync(deletionMarker(id))) {
+    res.writeHead(409); res.end('Conversation busy or closing'); return;
+  }
+  if (sessions.has(id)) await archiveSessionById(sessions, id);
+  else if (!readArchiveIndex().has(id)) { res.writeHead(404); res.end('Conversation not found'); return; }
   res.writeHead(200, { "Content-Type": "application/json" });
   res.end(JSON.stringify({ ok: true }));
 }
 
 async function archiveSessionById(sessions: Map<string, Session>, id: string): Promise<void> {
   const session = sessions.get(id);
+  if (pendingArchiveChanges.has(id) || _pendingDeletes.has(id) || fs.existsSync(deletionMarker(id))) throw Error('Conversation operation in progress');
   if (session) {
     if (session._closing) throw new Error("session closing");
     session.collaboration?.stopSession(session.id);
@@ -2905,7 +3101,7 @@ async function archiveSessionById(sessions: Map<string, Session>, id: string): P
         await persistReplayFile(id, session.replay);
         if (_writeBufs.get(id)?.frames.length) throw new Error("history could not be saved; archive aborted");
       }
-      await saveArchivedSession(id, Date.now());
+      await saveArchivedSession(id, { archivedAt: Date.now(), revision: randomUUID() });
     } catch (err) {
       session._closing = false;
       const buf = _writeBufs.get(id);
@@ -2935,7 +3131,7 @@ async function archiveSessionById(sessions: Map<string, Session>, id: string): P
     if (lock) { try { await lock; } catch {} }
     if (!_writeBufs.get(id)?.frames.length) { _replayOwners.delete(id); _replayWriters.delete(id); }
   }
-  if (!session) await saveArchivedSession(id, Date.now());
+  if (!session && !readArchiveIndex().has(id)) throw Error('Conversation not found');
 }
 
 async function unarchiveSession(
@@ -2949,37 +3145,24 @@ async function unarchiveSession(
   try { id = (JSON.parse(body) as { id?: string }).id ?? ""; } catch {}
   if (!id || !/^[0-9a-f]{4,32}$/i.test(id)) { res.statusCode = 400; res.end("invalid id"); return; }
 
-  const archived = await loadArchivedSessions();
-  if (fs.existsSync(path.join(SESSIONS_DIR, `${id}.deleted`))) { res.writeHead(409); res.end("session deleted; retry DELETE to finish cleanup"); return; }
-  if (!archived.has(id)) { res.statusCode = 404; res.end("not archived"); return; }
-
-  // Read meta to get cwd, title, and timing
-  let cwd = os.homedir();
-  let startedAt = Date.now();
-  let title: string | undefined;
-  let firstQuery: string | undefined;
-  let restoredMeta: Partial<Session> = {};
+  const record = readArchiveIndex().get(id);
+  if (sessions.has(id) || pendingArchiveChanges.has(id) || _pendingDeletes.has(id) || archiveDeletionPending(id, record)) {
+    res.writeHead(409); res.end('Conversation is active, changing, or deleted'); return;
+  }
+  if (record === undefined) { res.writeHead(404); res.end('Not archived'); return; }
+  pendingArchiveChanges.add(id);
   try {
-    const metaRaw = await fs.promises.readFile(sessionMetaPath(id), "utf-8");
-    const meta = JSON.parse(metaRaw);
-    restoredMeta = meta;
-    cwd = meta.cwd || cwd;
-    startedAt = meta.startedAt || startedAt;
-    title = meta.title || meta.userTitle || undefined;
-    firstQuery = meta.firstQuery || undefined;
-  } catch {}
-
-  if (sessions.has(id) || _pendingDeletes.has(id)) { res.writeHead(409); res.end("session already active or closing"); return; }
-  try {
-    await createSession(sessions, opts, cwd, {
-      ...restoredMeta,
+    // An I/O error must not silently restore a different conversation.
+    const meta = JSON.parse(await fs.promises.readFile(sessionMetaPath(id), 'utf8'));
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta) || typeof meta.cwd !== 'string' || !meta.cwd
+        || (meta.id !== undefined && meta.id !== id)) throw Error('Invalid archived conversation metadata');
+    await createSession(sessions, { ...opts, beforeRestorePublication: () => saveArchivedSession(id) }, meta.cwd, {
+      ...meta,
       id,
-      startedAt,
-      title,
-      firstQuery,
+      startedAt: Number.isFinite(meta.startedAt) ? meta.startedAt : Date.now(),
+      title: archivedTitle(meta) || undefined,
       replay: [],
     });
-    await saveArchivedSession(id);
   } catch (err) {
     const failed = sessions.get(id);
     if (failed) {
@@ -2999,6 +3182,8 @@ async function unarchiveSession(
     res.statusCode = 500;
     res.end("failed to restore session");
     return;
+  } finally {
+    pendingArchiveChanges.delete(id);
   }
   res.writeHead(200, { "Content-Type": "application/json" });
   res.end(JSON.stringify({ ok: true }));
@@ -3228,15 +3413,19 @@ async function listFiles(res: http.ServerResponse, session: Session, subdir?: st
   res.end(JSON.stringify({ cwd: targetDir, files }));
 }
 
-async function deleteSession(sessions: Map<string, Session>, id: string, approvedOperation = false): Promise<void> {
-  if (sessions.get(id)?._hostOperation && !approvedOperation) throw new Error("Conversation operation in progress");
+const detachSseSubscription = new WeakMap<http.ServerResponse, (session: Session) => void>();
+
+async function deleteSession(sessions: Map<string, Session>, id: string, approvedOperation = false, ownsArchiveChange = false): Promise<void> {
+  const existing = sessions.get(id);
+  if ((existing?._hostOperation && !approvedOperation) || (existing?._closing && !existing._deletingFiles)
+      || (pendingArchiveChanges.has(id) && !ownsArchiveChange)) throw new Error('Conversation operation in progress');
   let pending = _pendingDeletes.get(id);
   if (!pending) {
     pending = (async () => {
       // Persist intent before closing anything. Errors keep DELETE retryable,
       // while this marker excludes residual files from restoration.
       await ensureSessionsDir();
-      await fs.promises.writeFile(path.join(SESSIONS_DIR, `${id}.deleted`), "deleted\n");
+      if (!fs.existsSync(deletionMarker(id))) await fs.promises.writeFile(deletionMarker(id), 'deleted\n');
       _deletedIds.add(id);
       const session = sessions.get(id);
       const storeWrites = session?.store?.seal();
@@ -3247,9 +3436,15 @@ async function deleteSession(sessions: Map<string, Session>, id: string, approve
         session._deletingFiles = true;
         session._cancelRestore?.();
         stopIdleWatchdog(session);
-        try { session.bridge?.close(); } catch {}
-        for (const r of session.sseClients) { try { r.end(); } catch {} }
+        // Detach before closing the bridge: its onClose may end any responses
+        // still registered on this session.
+        for (const r of session.sseClients) {
+          const detach = detachSseSubscription.get(r);
+          if (detach) detach(session);
+          else { try { r.end(); } catch {} }
+        }
         session.sseClients.clear();
+        try { session.bridge?.close(); } catch {}
         sessions.delete(id);
       }
       const buf = _writeBufs.get(id);
@@ -3358,18 +3553,41 @@ async function openSseMulti(
   const writer = getSseWriter(res);
   writer.write(`: connected ${subs.length}\n\n`);
 
+  const uniqueSubs = subs.filter((sub, index) => subs.findIndex(other => other.id === sub.id) === index)
+    .map(sub => ({ ...sub, session: sessions.get(sub.id) }));
+  // Count known subscriptions before any lazy restore yields, not just those
+  // already attached to receive live frames. Missing IDs still get error frames.
+  const remaining = new Set(uniqueSubs.flatMap(({ session }) => session ? [session] : []));
   let disconnected = false;
-  const attached = new Set<Session>();
+  let ending: Promise<void> | undefined;
   const cleanup = () => {
     disconnected = true;
-    for (const session of attached) session.sseClients.delete(res);
-    attached.clear();
+    detachSseSubscription.delete(res);
+    req.off("close", cleanup);
+    res.off("close", cleanup);
+    res.off("finish", cleanup);
+    for (const session of remaining) session.sseClients.delete(res);
+    remaining.clear();
   };
   req.on("close", cleanup);
   res.on("close", cleanup);
-  await Promise.all(subs.filter((sub, index) => subs.findIndex(other => other.id === sub.id) === index).map(async ({ id, tail, cursor }) => {
+  res.on("finish", cleanup);
+  const isOpen = () => !disconnected && !writer.closed && !res.writableEnded && !res.destroyed;
+  const detach = (session: Session) => {
+    session.sseClients.delete(res);
+    if (remaining.delete(session) && !remaining.size && isOpen()) {
+      ending = writer.flush().then(flushed => { if (flushed && isOpen()) res.end(); });
+    }
+  };
+  detachSseSubscription.set(res, detach);
+  const canAttach = (session: Session) => {
+    if (!isOpen()) return false;
+    if (!session._closed && !session._closing) return true;
+    detach(session);
+    return false;
+  };
+  await Promise.all(uniqueSubs.map(async ({ id, tail, cursor, session }) => {
     const since = cursor ?? globalSince;
-    const session = sessions.get(id);
     if (!session) {
       const errFrame = `id: ${nextFrameId()}\ndata: ${JSON.stringify({ meta: { source: id, ts: Date.now(), name: "ui:error" }, payload: { message: "Session not found." } })}\n\n`;
       try { writer.write(errFrame); } catch {}
@@ -3394,7 +3612,7 @@ async function openSseMulti(
       }
       // Keep persisted history readable even when the remote backend cannot resume.
     }
-    if (disconnected || writer.closed || res.writableEnded || session._closed || session._closing) return;
+    if (!canAttach(session)) return;
     if (tail > 0) {
       if (session.hasUnread) { session.hasUnread = false; session._onHostChange?.("read"); }
       // Persist any text emitted since the last flush (an in-flight turn's
@@ -3419,8 +3637,9 @@ async function openSseMulti(
         try { writer.write(sseFrame({ source: id, ts: Date.now(), name }, payload)); } catch { return; }
       }
       try { writer.write(sseFrame({ source: id, ts: Date.now(), name: "agent:request-status" }, session.lastRequestStatus ?? { phase: "clear" })); } catch { return; }
+      // A reconnect can read the same synthetic terminal after a live compaction.
       const doneMeta = { source: id, ts: Date.now(), name: "hub:replay-done" };
-      try { writer.write(`id: ${nextFrameId()}\ndata: ${JSON.stringify({ meta: doneMeta })}\n\n`); } catch { return; }
+      try { writer.write(sseFrame(doneMeta, { activity: session.isProcessing })); } catch { return; }
     } else if (since > 0) {
       // Only clear hasUnread once this connection has actually received the
       // missed frames — clearing up-front would lose the unread badge if
@@ -3455,13 +3674,12 @@ async function openSseMulti(
       if (sentAny && session.hasUnread) { session.hasUnread = false; session._onHostChange?.("read"); }
       try { writer.write(sseFrame({ source: id, ts: Date.now(), name: "agent:request-status" }, session.lastRequestStatus ?? { phase: "clear" })); } catch { return; }
     }
-    if (disconnected || writer.closed || res.writableEnded || session._closed || session._closing) return;
+    if (!canAttach(session)) return;
     session.sseClients.add(res);
-    attached.add(session);
   }));
   // Attach live subscriptions before waiting: events emitted during a slow
   // replay stay behind the captured history and its terminal marker.
-  await writer.flush();
+  await (ending ?? writer.flush());
 }
 
 async function ptyInput(req: http.IncomingMessage, res: http.ServerResponse, session: Session): Promise<void> {
@@ -4577,7 +4795,9 @@ async function rebuildReplay(
   // Terminal marker so clients can mount the rebuilt batch atomically.
   // Mirrors openSseMulti's replay-done: broadcast-only, never buffered or
   // persisted (the name is deliberately not in REPLAY_NAMES).
-  pushFrame(session, "hub:replay-done", sseFrame({ source: session.id, ts: Date.now(), name: "hub:replay-done" }, {}));
+  // Synthetic terminals close the rendered history, not a live turn that
+  // triggered compaction. Snapshot live activity at this replay boundary.
+  pushFrame(session, "hub:replay-done", sseFrame({ source: session.id, ts: Date.now(), name: "hub:replay-done" }, { activity: session.isProcessing }));
   await persistReplayFile(session.id, frames);
 }
 
@@ -4914,6 +5134,47 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, root: 
       res.end(data);
     });
   });
+}
+
+async function customSubagentEndpoint(req: http.IncomingMessage, res: http.ServerResponse, store: CustomSubagentStore, projectFor: () => string | undefined, changed: (projectId: string) => void): Promise<void> {
+  const send = (status: number, payload: object) => {
+    res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(payload));
+  };
+  const success = (projectId: string, snapshot: ReturnType<CustomSubagentStore['read']>) => send(200,
+    { available: true, projectId, revision: snapshot.revision, profiles: snapshot.profiles.map(({ writeGrant, ...profile }) => ({ ...profile,
+      ...(writeGrant ? { writePaths: writeGrant.paths, writeRoot: writeGrant.root } : {}),
+    })), tools: CUSTOM_SUBAGENT_TOOLS });
+  try {
+    if (req.method === 'GET') {
+      const projectId = projectFor();
+      if (!projectId) return send(200, { available: false, profiles: [], tools: [] });
+      return success(projectId, store.read(projectId));
+    }
+    if (req.method !== 'POST' && req.method !== 'DELETE' && req.method !== 'PATCH') {
+      res.setHeader('Allow', 'GET, POST, DELETE, PATCH');
+      return send(405, { error: 'Method not allowed' });
+    }
+    if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] ?? '')) return send(415, { error: 'Expected JSON' });
+    const before = projectFor();
+    if (!before) return send(409, { error: 'Current project is unavailable' });
+    const body = await readLimitedBody(req, 96 * 1024);
+    let input: Record<string, unknown>;
+    try { input = JSON.parse(body.toString('utf8')); } catch { return send(400, { error: 'Invalid JSON' }); }
+    const key = req.method === 'POST' ? 'profile' : 'id';
+    if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length !== 3 ||
+        !['projectId', 'revision', key].every(field => Object.hasOwn(input, field))) return send(400, { error: 'Invalid profile request' });
+    // No await between scope revalidation, revision check and atomic write.
+    if (input.projectId !== before || projectFor() !== before) return send(409, { error: 'Current project changed' });
+    const snapshot = store.mutate(before, input.revision, req.method === 'POST' ? { save: input.profile }
+      : req.method === 'PATCH' ? { revoke: input.id } : { remove: input.id });
+    changed(before);
+    return success(before, snapshot);
+  } catch (error) {
+    if (error instanceof CustomSubagentError) return send(error.status, { error: error.message });
+    if ((error as { status?: unknown }).status === 413) return send(413, { error: 'Profile request too large' });
+    return send(503, { error: 'Custom subagent settings are unavailable' });
+  }
 }
 
 async function setSubagentModel(req: http.IncomingMessage, res: http.ServerResponse, session: Session): Promise<void> {

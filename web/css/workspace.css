@@ -312,7 +312,8 @@ dialog.artifact-preview { font-family: var(--font-sans); box-shadow: var(--shado
 .permission-card .approval-items:not(:empty) { max-height:none; overflow:visible; }
 .permission-card .approval-items dl:empty { display:none; }
 .permission-purpose { padding-inline:var(--space-3, 12px); font-family:var(--font-sans); font-size:var(--fs-sm); }
-@media (max-width:700px) {
+.browser-pane[data-layout="compact"] { container-type:inline-size; }
+@container (max-width:700px) {
   .browser-pane[data-layout="compact"][data-view="web"] header {
     display:grid; grid-template-columns:auto auto minmax(0,1fr) auto auto;
     height:auto; gap:2px 5px; padding:4px 8px;
@@ -322,5 +323,15 @@ dialog.artifact-preview { font-family: var(--font-sans); box-shadow: var(--shado
   .browser-pane[data-layout="compact"][data-view="web"] .browser-close { grid-area:1 / 5; }
   .browser-pane[data-layout="compact"][data-view="web"] .browser-back { grid-area:2 / 1; }
   .browser-pane[data-layout="compact"][data-view="web"] .browser-forward { grid-area:2 / 2; }
-  .browser-pane[data-layout="compact"][data-view="web"] .browser-origin { grid-area:2 / 3 / 3 / -1; }
+  .browser-pane[data-layout="compact"][data-view="web"] .browser-origin { grid-area:2 / 3; }
+  .browser-pane[data-layout="compact"][data-view="web"] .browser-keep { grid-area:2 / 4 / 3 / -1; justify-self:end; }
+}
+@container (max-width:300px) {
+  .browser-pane[data-layout="compact"][data-view="web"] header { grid-template-columns:auto auto minmax(0,1fr) auto; }
+  .browser-pane[data-layout="compact"][data-view="web"] .browser-close { grid-area:1 / 4; justify-self:end; }
+  .browser-pane[data-layout="compact"][data-view="web"] .browser-owner { grid-area:2 / 1 / 3 / 4; align-items:flex-start; min-width:0; }
+  .browser-pane[data-layout="compact"][data-view="web"] .browser-keep { grid-area:2 / 4; }
+  .browser-pane[data-layout="compact"][data-view="web"] .browser-back { grid-area:3 / 1; }
+  .browser-pane[data-layout="compact"][data-view="web"] .browser-forward { grid-area:3 / 2; }
+  .browser-pane[data-layout="compact"][data-view="web"] .browser-origin { grid-area:3 / 3 / 4 / -1; }
 }

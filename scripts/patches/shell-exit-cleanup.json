@@ -1,0 +1,38 @@
+{
+  "files": [
+    {
+      "path": "src/shell/shell.ts",
+      "hunks": [
+        {
+          "before": "  private tmpDir?: string;\n",
+          "after": "  private tmpDir?: string;\n  private exitCleanup?: () => void;\n"
+        },
+        {
+          "before": "      process.on(\"exit\", () => {\n        try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}\n      });",
+          "after": "      this.exitCleanup = () => {\n        try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}\n      };\n      process.on(\"exit\", this.exitCleanup);"
+        },
+        {
+          "before": "    this.ptyProcess.kill();\n    if (this.tmpDir) {\n      fs.rmSync(this.tmpDir, { recursive: true, force: true });\n    }",
+          "after": "    this.ptyProcess.kill();\n    if (this.tmpDir) {\n      fs.rmSync(this.tmpDir, { recursive: true, force: true });\n    }\n    // Keep the exit fallback if close-time cleanup throws.\n    if (this.exitCleanup) {\n      process.off(\"exit\", this.exitCleanup);\n      this.exitCleanup = undefined;\n    }"
+        }
+      ]
+    },
+    {
+      "path": "dist/shell/shell.js",
+      "hunks": [
+        {
+          "before": "    tmpDir;\n",
+          "after": "    tmpDir;\n    exitCleanup;\n"
+        },
+        {
+          "before": "            process.on(\"exit\", () => {\n                try {\n                    fs.rmSync(dir, { recursive: true, force: true });\n                }\n                catch { }\n            });",
+          "after": "            this.exitCleanup = () => {\n                try {\n                    fs.rmSync(dir, { recursive: true, force: true });\n                }\n                catch { }\n            };\n            process.on(\"exit\", this.exitCleanup);"
+        },
+        {
+          "before": "        this.ptyProcess.kill();\n        if (this.tmpDir) {\n            fs.rmSync(this.tmpDir, { recursive: true, force: true });\n        }",
+          "after": "        this.ptyProcess.kill();\n        if (this.tmpDir) {\n            fs.rmSync(this.tmpDir, { recursive: true, force: true });\n        }\n        // Keep the exit fallback if close-time cleanup throws.\n        if (this.exitCleanup) {\n            process.off(\"exit\", this.exitCleanup);\n            this.exitCleanup = undefined;\n        }"
+        }
+      ]
+    }
+  ]
+}

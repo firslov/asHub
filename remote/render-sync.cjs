@@ -37,6 +37,7 @@ const server=http.createServer(async(req,res)=>{
   await page.goto(`http://127.0.0.1:${server.address().port}/mobile/`);
   await page.waitForFunction(()=>sessions.length===2);await page.evaluate(()=>openSession('aaaaaa'));
   await page.waitForFunction(()=>testStreams.length===1);assert.match(await page.locator('#connection').textContent(),/正在同步/);
+  assert(await page.locator('#sync-status').isHidden(),'routine sync uses the header without a duplicate body notice');
   await page.evaluate(()=>{testStreams[0].onopen();testStreams[0].handlers.reset();emitTest('agent:response-segment',{text:'已完成的工作记录'});emitTest('agent:processing-done');});
   assert(await page.locator('#send').isDisabled());assert(await page.locator('#sync-retry').isHidden());
   await page.evaluate(()=>emitTest('hub:replay-done'));await page.waitForFunction(()=>streamReady);

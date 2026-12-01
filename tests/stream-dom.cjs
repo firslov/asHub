@@ -9,6 +9,7 @@ class Node {
  get lastElementChild(){return this.children.at(-1)??null;}
  get previousElementSibling(){const a=this.parentElement?.children;return a?.[a.indexOf(this)-1]??null;}
  get nextSibling(){const a=this.parentElement?.children;return a?.[a.indexOf(this)+1]??null;}
+ get nextElementSibling(){return this.nextSibling;}
  get parentNode(){return this.parentElement;}
  appendChild(n){n.remove();this.children.push(n);n.parentElement=this;return n;}
  append(...ns){ns.forEach(n=>this.appendChild(n));}

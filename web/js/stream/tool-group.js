@@ -113,7 +113,7 @@ const updateToolGroupHead = (g) => {
 export const refreshToolSummaries = (row) => {
   refreshActivity(row);
   for (let g = row?.closest(".tool-group"); g; g = g.parentElement?.closest(".tool-group")) {
-    if (groupState.has(g)) updateToolGroupHead(g);
+    if (groupState.has(g) && !g.classList.contains("activity-inline-tools")) updateToolGroupHead(g);
   }
   for (let phase = row?.closest(".reasoning-phase"); phase; phase = phase.parentElement?.closest(".reasoning-phase")) {
     refreshReasoningFailures(phase);
@@ -151,6 +151,9 @@ const openToolGroup = (session) => {
   groupState.set(g, { head, body });
   hideEmptyState(session);
   insertStreamNode(session, g);
+  // The activity disclosure owns the preview. Only a standalone, legacy
+  // group needs its own collapse control.
+  if (g.closest(".execution-activity")) g.classList.add("activity-inline-tools");
   if (session) session.toolGroup.current = g;
   maybeScroll(session);
   return g;
@@ -158,14 +161,20 @@ const openToolGroup = (session) => {
 
 export const appendToGroup = (session, node) => {
   const g = openToolGroup(session);
-  groupState.get(g).body.appendChild(node);
+  const { body } = groupState.get(g);
+  if (g.classList.contains("activity-inline-tools") && node.classList.contains("tool-row")) {
+    const call = document.createElement("div");
+    call.className = "activity-call";
+    call.appendChild(node);
+    body.appendChild(call);
+  } else body.appendChild(node);
   refreshActivity(g);
   maybeScroll(session);
 };
 
 export const bumpToolCount = (session) => {
   const g = openToolGroup(session);
-  if (toolCount(g) >= TOOL_GROUP_COLLAPSE) {
+  if (!g.classList.contains("activity-inline-tools") && toolCount(g) >= TOOL_GROUP_COLLAPSE) {
     groupState.get(g).head.hidden = false;
     if (!g.dataset.userToggled) setToolGroupCollapsed(g, true);
     updateToolGroupHead(g);
@@ -178,7 +187,7 @@ export const closeToolGroup = (session) => {
   if (!g) return;
   session.toolGroup.current = null;
   if (groupState.get(g).body.children.length === 0) { g.remove(); return; }
-  if (toolCount(g) >= TOOL_GROUP_COLLAPSE) {
+  if (!g.classList.contains("activity-inline-tools") && toolCount(g) >= TOOL_GROUP_COLLAPSE) {
     if (!g.dataset.userToggled) setToolGroupCollapsed(g, true);
     updateToolGroupHead(g);
   }
@@ -215,6 +224,6 @@ document.addEventListener("langchange", () => {
   document.querySelectorAll(".tool-group-head").forEach((head) => {
     const g = head.closest(".tool-group");
     if (!g) return;
-    if (groupState.has(g)) updateToolGroupHead(g);
+    if (groupState.has(g) && !g.classList.contains("activity-inline-tools")) updateToolGroupHead(g);
   });
 });

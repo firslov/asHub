@@ -12,7 +12,7 @@ function config(){
  const m=u.e.load('web/js/config-panel.js');const el=id=>u.doc.getElementById(id),mode=x=>el('config-mode-tabs').events.click[0]({target:{closest:()=>({dataset:{mode:x}})}});return{...u,m,el,mode};
 }
 function subagents(){
- const u=ui();u.doc.getElementById('subagent-panel').hidden=true;u.modules['./state.js'].agentInfo={provider:'test'};u.modules['./sse.js']={setModelCache:()=>true};
+ const u=ui();u.modules['./i18n.js'].scanI18n=()=>{};u.modules['../vendor/signals-core.js'].untracked=fn=>fn();u.doc.getElementById('subagent-panel').hidden=true;u.modules['./state.js'].agentInfo={provider:'test'};u.modules['./sse.js']={setModelCache:()=>true};
  const label=new El(),wrap=new El(),card=new El();card.dataset.type='implement';label.closest=()=>card;label.parentElement=wrap;
  u.doc.getElementById('sa-types').querySelectorAll=q=>q==='.sa-model-label'?[label]:q==='.sa-model-select'?wrap.children:[];
  const m=u.e.load('web/js/subagent-panel.js','export const audit={buildModelSelects,refreshModelDropdowns};');m.audit.buildModelSelects();const select=wrap.children[0];select.options=[];

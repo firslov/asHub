@@ -42,6 +42,7 @@ interface SubagentReplayOutcome {
 type InterruptedSubagent = { subagentId?: string; toolCallId?: string; task?: string };
 type InterruptedSwarm = { swarmId: string; done: number; failed: number };
 const childPresets = new Set(['plan', 'explore', 'review', 'research', 'implement', 'subagent_resume']);
+const launchesChild = (name: string, action?: unknown) => childPresets.has(name) || (name === 'subagent_custom' && action === 'run');
 
 /** A cold bridge owns no previous running children or continuation state.
  * Keep completed outcomes while removing expired handles, then settle the
@@ -92,7 +93,7 @@ export function recoverSubagentReplay(frames: string[]): { children: Interrupted
       } else if (toolCallId && name === 'agent:tool-started') {
         launchOwners.delete(toolCallId);
         queued.delete(toolCallId);
-        if (childPresets.has(p.name)) queued.set(toolCallId, {
+        if (launchesChild(p.name, p.rawInput?.action)) queued.set(toolCallId, {
           toolCallId, task: typeof p.rawInput?.task === 'string' ? p.rawInput.task : undefined,
         });
       } else if (toolCallId && name === 'agent:tool-completed') queued.delete(toolCallId);
@@ -112,7 +113,7 @@ const toolKey = (entryId: string, callId: string) => JSON.stringify([entryId, ca
 export function subagentReplayState(frames: string[]) {
   const toolStarts = new Map<string, { entryId?: string; name?: string; task?: string; linked?: boolean; ambiguousQueue: boolean }>();
   const launches = new Map<string, { callId: string; entryId: string; terminal?: boolean }>();
-  const running = new Map<string, { name: string; payload: { subagentId: string; toolCallId: string; task: string; type?: string } }>();
+  const running = new Map<string, { name: string; payload: { subagentId: string; toolCallId: string; task: string; type?: string; label?: string } }>();
   const seen = new Set<string>(), ambiguous = new Set<string>();
   const saved = new Map<string, SubagentReplayOutcome>();
   let entryId: string | undefined;
@@ -133,7 +134,7 @@ export function subagentReplayState(frames: string[]) {
         const previous = toolStarts.get(callId);
         toolStarts.set(callId, {
           entryId, ambiguousQueue: !!previous && !previous.linked,
-          ...(childPresets.has(p.name) && typeof p.rawInput?.task === 'string' ? { name: p.name, task: p.rawInput.task } : {}),
+          ...(launchesChild(p.name, p.rawInput?.action) && typeof p.rawInput?.task === 'string' ? { name: p.name, task: p.rawInput.task } : {}),
         });
         if (entryId) {
           const key = toolKey(entryId, callId);
@@ -148,10 +149,12 @@ export function subagentReplayState(frames: string[]) {
         if (owner && typeof p.subagentId === 'string' && !launches.has(p.subagentId) && !start?.linked) {
           launches.set(p.subagentId, { callId, entryId: owner });
           if (start) start.linked = true;
-          if (start?.name && start.task !== undefined && start.task === p.task) {
+          const requestedTask = start?.name === 'subagent_custom' ? start.task?.trim() : start?.task;
+          if (start?.name && requestedTask !== undefined && requestedTask === p.task) {
             running.set(toolKey(owner, callId), { name: start.name, payload: {
-              subagentId: p.subagentId, toolCallId: callId, task: start.task,
+              subagentId: p.subagentId, toolCallId: callId, task: requestedTask,
               ...(typeof p.type === 'string' ? { type: p.type } : {}),
+              ...(typeof p.label === 'string' ? { label: p.label } : {}),
             } });
           }
         }
@@ -192,7 +195,8 @@ export function subagentReplayState(frames: string[]) {
       const key = toolKey(userEntry, callId);
       if (ambiguous.has(key)) return undefined;
       const child = running.get(key);
-      if (child && child.name === name && child.payload.task === task) return child.payload;
+      const requestedTask = name === 'subagent_custom' && typeof task === 'string' ? task.trim() : task;
+      if (child && child.name === name && child.payload.task === requestedTask) return child.payload;
       return undefined;
     },
   };

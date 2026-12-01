@@ -6,6 +6,8 @@ import { allSessions, setSessions } from "./store.js";
 import { activeSessionId, spaEnabled, switchTo, closeTab, openTabs, sessions, setSessionKind } from "./session-manager.js";
 import { effect, signal } from "../vendor/signals-core.js";
 import { t } from "./i18n.js";
+import { features } from "./extensions/feature-state.js";
+import { projectProgressPanel, projectProgressResource } from "./extensions/project-progress.js";
 
 const root = document.getElementById("projects");
 export const sidebarProjects = signal([]);
@@ -554,13 +556,14 @@ async function pollStatus(options) {
   });
   return sessionsRead = pending;
 }
-function projectDialog(title) {
-  if (dialog) return null;
+function projectDialog(title, parent = null) {
+  if (parent ? dialog !== parent || !parent.open : dialog) return null;
   const opener = document.activeElement;
-  const node = el('dialog', 'project-dialog'); dialog = node;
+  const node = el('dialog', 'project-dialog');
+  if (!parent) dialog = node;
   const content = el('div', 'project-form');
   const head = el('div', 'project-dialog-head');
-  const heading = el('h2', '', title); heading.id = 'project-action-title';
+  const heading = el('h2', '', title); heading.id = parent ? 'project-progress-title' : 'project-action-title';
   node.setAttribute('aria-labelledby', heading.id);
   const close = button('×', () => node.close(), 'project-manage'); close.setAttribute('aria-label', t('projects.cancel'));
   head.append(heading, close); content.append(head); node.append(content);
@@ -568,6 +571,57 @@ function projectDialog(title) {
   node.addEventListener('close', () => { node.remove(); if (dialog === node) dialog = null; if (opener?.isConnected) opener.focus(); else document.getElementById('sidebar-view-select')?.focus(); });
   document.body.append(node); node.showModal(); close.focus();
   return { node, content, close };
+}
+function attachProjectProgress(project, management, isBusy, isDeleting) {
+  let feature, progress;
+  const title = t('projects.collaborationProgress');
+  const trigger = button('', () => {
+    if (!feature || trigger.hidden || progress || isBusy()) return;
+    // Return to the invoking control even on platforms that don't focus clicked buttons.
+    trigger.focus();
+    const view = projectDialog(t('projects.collaborationProgress'), management);
+    if (!view) return;
+    progress = view.node;
+    view.node.classList.add('project-progress-dialog');
+    const body = el('div', 'project-progress-content extension-resource-host');
+    view.content.append(body);
+    let dispose;
+    const selectedFeature = feature;
+    view.node.addEventListener('close', () => { dispose?.(); progress = null; }, { once: true });
+    void import('./extensions/resource-view.js').then(({ mountResource }) => {
+      if (!view.node.open || !management.open) return;
+      dispose = mountResource(body, selectedFeature, projectProgressResource, {
+        projectId: project.id,
+        openConversation(id) {
+          view.node.close();
+          management.close();
+          if (spaEnabled()) void switchTo(id);
+          else window.location.href = '/' + encodeURIComponent(id) + '/';
+        },
+      });
+    }).catch(() => { if (view.node.open) body.textContent = t('projects.loadFailed'); });
+  }, 'project-progress-button');
+  const icon = el('span', 'project-progress-icon');
+  icon.setAttribute('aria-hidden', 'true');
+  icon.innerHTML = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" stroke-linecap="round"><path d="M2.5 3.5v9h11M4.8 9l2.4-2.3 2.1 1.4 3.6-3.7"/></svg>';
+  const label = el('span', 'project-progress-label');
+  const hint = el('span', 'project-progress-hint', t('projects.collaborationProgressHint'));
+  hint.id = 'project-progress-entry-hint';
+  label.append(el('span', 'project-progress-label-title', title), hint);
+  const arrow = el('span', 'project-progress-arrow');
+  arrow.setAttribute('aria-hidden', 'true');
+  trigger.append(icon, label, arrow);
+  trigger.setAttribute('aria-label', title);
+  trigger.setAttribute('aria-describedby', hint.id);
+  trigger.setAttribute('aria-haspopup', 'dialog');
+  const unsubscribe = features.subscribe(snapshot => {
+    const next = snapshot.features.find(f => f.enabled && f.state === 'active' && projectProgressPanel(f));
+    if (feature?.pluginId !== next?.pluginId && progress?.open) progress.close();
+    feature = next;
+    trigger.hidden = !feature || isDeleting();
+  });
+  management.addEventListener('close', () => { unsubscribe(); if (progress?.open) progress.close(); }, { once: true });
+  return trigger;
 }
 function deleteProjectChat(session, project) {
   const view = projectDialog(t('projects.removeChat')); if (!view) return;
@@ -742,20 +796,31 @@ function newProjectChat(project) {
   const vpnChoices = el('div', 'project-choices'); vpnField.append(vpnChoices);
   let selectedModel = null, selectedBackend = null, thinking = 'default', proxyEnabled = null;
   let catalog = [], catalogLoaded = false, catalogLoading = false, backends = [];
-  const chooseLevel = () => {
-    levels.replaceChildren();
-    const choices = selectedModel?.thinkingLevels?.length ? ['default', ...selectedModel.thinkingLevels] : ['default'];
-    for (const level of choices) {
-      const b = button(thinkingLabel(level), () => { thinking = level; chooseLevel(); }, 'project-choice');
-      b.ariaPressed = String(thinking === level); b.disabled = busy || !!createdId || !!selectedBackend; levels.append(b);
+  const syncChoices = (container, choices, selected, select) => {
+    const disabled = busy || !!createdId || !!selectedBackend;
+    const existing = Array.from(container.children);
+    const focused = existing.includes(document.activeElement) ? document.activeElement.dataset.choice : null;
+    if (existing.length !== choices.length || choices.some(([value], i) => existing[i].dataset.choice !== String(value))) {
+      container.replaceChildren(...choices.map(([value]) => {
+        const b = button('', () => select(value), 'project-choice');
+        b.dataset.choice = String(value);
+        return b;
+      }));
     }
+    choices.forEach(([value, label], i) => {
+      const b = container.children[i];
+      setText(b, label);
+      b.ariaPressed = String(selected === value); b.disabled = disabled;
+      if (!disabled && focused === b.dataset.choice && document.activeElement !== b) b.focus();
+    });
+  };
+  const chooseLevel = () => {
+    const choices = ['default', ...(selectedModel?.thinkingLevels || [])];
+    syncChoices(levels, choices.map(level => [level, thinkingLabel(level)]), thinking, level => { thinking = level; chooseLevel(); });
   };
   const chooseVpn = () => {
-    vpnChoices.replaceChildren();
-    for (const [value, label] of [[null, 'network.reset'], [true, 'network.on'], [false, 'network.off']]) {
-      const b = button(t(label), () => { proxyEnabled = value; chooseVpn(); }, 'project-choice');
-      b.ariaPressed = String(proxyEnabled === value); b.disabled = busy || !!createdId || !!selectedBackend; vpnChoices.append(b);
-    }
+    syncChoices(vpnChoices, [[null, t('network.reset')], [true, t('network.on')], [false, t('network.off')]], proxyEnabled,
+      value => { proxyEnabled = value; chooseVpn(); });
   };
   const chooseModel = (model, backend = null) => {
     if (busy || createdId || (backend && !backends.includes(backend))) return;
@@ -767,19 +832,29 @@ function newProjectChat(project) {
     modelList.hidden = true; modelToggle.ariaExpanded = 'false'; modelToggle.focus();
   };
   const drawModels = () => {
+    const active = document.activeElement;
+    const focused = !modelList.hidden && modelOptions.contains(active) ? active.dataset.choice : undefined;
     const query = modelSearch.value.trim().toLowerCase(); modelOptions.replaceChildren();
+    let nextFocus;
+    const appendChoice = (b, key) => {
+      b.dataset.choice = key;
+      modelOptions.append(b);
+      if (key === focused) nextFocus = b;
+    };
     const defaultOption = button(t('projects.defaultModel'), () => chooseModel(null), 'project-model-option');
-    defaultOption.ariaPressed = String(!selectedModel && !selectedBackend); modelOptions.append(defaultOption);
+    defaultOption.ariaPressed = String(!selectedModel && !selectedBackend); appendChoice(defaultOption, 'default');
     for (const backend of backends.filter(b => b.label.toLowerCase().includes(query))) {
       const b = button(backend.label, () => chooseModel(null, backend), 'project-model-option');
-      b.ariaPressed = String(selectedBackend === backend); modelOptions.append(b);
+      b.ariaPressed = String(selectedBackend === backend); appendChoice(b, `backend:${backend.id}`);
     }
     for (const model of catalog.filter(m => (m.id + ' ' + m.provider).toLowerCase().includes(query))) {
       const b = button('', () => chooseModel(model), 'project-model-option');
-      b.append(el('span', '', model.id), el('small', '', model.provider)); b.ariaPressed = String(selectedModel === model); modelOptions.append(b);
+      b.append(el('span', '', model.id), el('small', '', model.provider)); b.ariaPressed = String(selectedModel === model);
+      appendChoice(b, `model:${JSON.stringify([model.provider, model.id])}`);
     }
     if (catalogLoading) modelOptions.append(el('p', 'project-note', t('projects.loading')));
-    else if (!catalogLoaded) modelOptions.append(button(t('projects.retry'), loadModels, 'project-history'));
+    else if (!catalogLoaded) appendChoice(button(t('projects.retry'), loadModels, 'project-history'), 'retry');
+    if (focused !== undefined) (nextFocus || modelSearch).focus();
   };
   const loadModels = async () => {
     if (catalogLoading) return;
@@ -947,12 +1022,14 @@ function edit(project) {
     currentDialog.addEventListener("close", () => newProjectChat(project), { once: true });
     currentDialog.close();
   }, "project-button project-add-conversation") : null;
+  const progress = project ? attachProjectProgress(project, currentDialog, () => busy || picking || deleting, () => deleting) : null;
   const remove = project ? button(t("projects.delete"), () => {
     if (!deleting) {
       deleting = true; heading.textContent = t("projects.delete"); remove.textContent = t("projects.confirmDelete");
       name.readOnly = true;
       hint.hidden = search.hidden = picker.hidden = save.hidden = directoryLabel.hidden = directoryHint.hidden = browse.hidden = true;
       if (addConversation) addConversation.hidden = true;
+      if (progress) progress.hidden = true;
       review?.sync();
       deleteOptions.hidden = false; keep.focus(); return;
     }
@@ -1007,6 +1084,7 @@ function edit(project) {
   form.append(top, nameLabel, directoryLabel, browse, directoryHint, hint, search, picker, deleteOptions, status, footer); dialog.append(form);
   if (addConversation) form.insertBefore(addConversation, search);
   if (review) form.insertBefore(review.node, search);
+  if (progress) form.insertBefore(progress, hint);
   // Modal keyboard actions must not reach global shortcuts (Escape cancels a turn).
   dialog.addEventListener("keydown", ev => ev.stopPropagation());
   dialog.addEventListener("cancel", ev => { if (busy) ev.preventDefault(); });

@@ -3,7 +3,16 @@ const { app, BrowserWindow } = require('electron');
 const { env, Bridge, path, root, fs } = require('./harness.cjs');
 const { once } = require('node:events');
 const assert = require('node:assert/strict');
-const fixture = env({ globals: {setTimeout, clearTimeout, setInterval, clearInterval} });
+let blockedCleanup = '', blockedMarker = '';
+const fixture = env({ globals: {setTimeout, clearTimeout, setInterval, clearInterval}, modules: {
+  'node:fs': { ...fs, promises: { ...fs.promises, async writeFile(file, ...args) {
+    if (file === blockedMarker) throw Object.assign(Error('synthetic marker write failure'), { code: 'EACCES' });
+    return fs.promises.writeFile(file, ...args);
+  }, async unlink(file) {
+    if (file === blockedCleanup) throw Object.assign(Error('synthetic cleanup failure'), { code: 'EACCES' });
+    return fs.promises.unlink(file);
+  } } },
+} });
 fixture.clock(Date.now());
 app.setPath('userData', path.join(fixture.dir, 'archive-profile'));
 app.on('window-all-closed', () => {});
@@ -34,6 +43,11 @@ app.whenReady().then(async () => {
     fs.mkdirSync(path.join(cwd, 'fixture-dir'));
     fs.writeFileSync(path.join(cwd, 'fixture-dir', 'notes.txt'), 'fixture');
     const ids = [];
+    async function networkOverride(id) {
+      const response = await fetch(base + '/api/settings/network', {method:'PUT', headers:{'Content-Type':'application/json','X-Ashub-Local':'1'}, body:JSON.stringify({session:id,enabled:false})});
+      assert.equal(response.status,200);
+      assert.equal((await response.json()).sessions[id],false);
+    }
     for (const name of ['归档检查', '另一条历史']) {
       const {instanceId} = await api('/sessions', {cwd}); ids.push(instanceId);
       await api(`/${instanceId}/title`, {title:name});
@@ -85,7 +99,7 @@ app.whenReady().then(async () => {
     const escape = () => js(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}))`);
 
     // An old saved view must not strand the list on a removed destination.
-    await js(`localStorage.setItem('ash.sidebar-view','archive');localStorage.setItem('ash.lang','zh');`);
+    await js(`localStorage.setItem('ash.sidebar-view','archive');localStorage.setItem('ash.lang','zh');localStorage.setItem('ash-theme','light');`);
     await win.loadURL(`${base}/${active}/`);
     await wait(`import('/js/sidebar.js').then(m=>m.sidebarView.peek()==='sessions')`);
     await wait(`import('/js/session-manager.js').then(m=>m.activeSessionId.peek()===${JSON.stringify(active)})`);
@@ -233,5 +247,168 @@ app.whenReady().then(async () => {
     assert.equal(await js(`document.querySelector('#archive-filter').value`),'另一条历史');
     assert.equal(win.webContents.getURL(),before);
     console.log('PASS across two Electron windows: remote restore keeps the current drawer, filter, and keyboard focus');
+
+    // A stale confirmation must not delete a subsequently re-archived copy.
+    fixture.clock(Date.now() + 60000);
+    await api('/api/sessions/archive', {id:first});
+    const oldArchive = (await api('/api/sessions/archived')).find(x=>x.id===first);
+    const oldVersion = oldArchive.revision;
+    await api('/api/sessions/unarchive', {id:first});
+    const deleteRoute = id => `/api/sessions/archived/${id}`;
+    const remove = (id, at) => fetch(base + deleteRoute(id), {method:'DELETE', headers:{'If-Match':`"${at}"`}});
+    assert.equal((await remove(first,oldVersion)).status,409,'archive deletion must not target a restored conversation');
+    await networkOverride(first);
+    await networkOverride(second);
+    const [group] = await api('/api/projects', { action:'create', cwd, name:'Archive test', add:[first, second] });
+    await api('/api/projects', { action:'pin', id:group.id, sessionId:first, pinned:true });
+    // The clock has not advanced; independent archive identity must still change.
+    await api('/api/sessions/archive', {id:first});
+    const newArchive = (await api('/api/sessions/archived')).find(x=>x.id===first);
+    assert.equal(newArchive.archivedAt,oldArchive.archivedAt);
+    assert.notEqual(newArchive.revision,oldVersion);
+    await api('/api/sessions/archive', {id:first});
+    assert.equal((await api('/api/sessions/archived')).find(x=>x.id===first).revision,newArchive.revision);
+    await api('/api/sessions/archive', {id:second});
+    assert.equal((await remove(first,oldVersion)).status,412,'old confirmation must not delete a new archive');
+    await find(''); await click('#archive-refresh');
+    await wait(`${visible}.length===2`);
+    await wait(`${visible}.length===2`, jsSecond);
+    // A refresh can reorder the same two rows without removing either ID.
+    await js(`window.reorderArchiveFixture=window.fetch;window.fetch=(async(url,opts)=>{
+      const response=await window.reorderArchiveFixture(url,opts);
+      return url==='/api/sessions/archived' ? new Response(JSON.stringify((await response.json()).reverse())) : response;
+    }); true`);
+    const order = await js(visible);
+    const movedControl = row(order[1])+' .archive-history';
+    await js(`document.querySelector(${JSON.stringify(movedControl)}).focus()`);
+    await click('#archive-refresh');
+    await wait(`${visible}[0]===${JSON.stringify(order[1])}`);
+    assert.equal(await js(`document.activeElement.matches(${JSON.stringify(movedControl)})`),true,'row reordering lost keyboard focus');
+    await js('window.fetch=window.reorderArchiveFixture; true');
+    await click('#archive-refresh');
+    await wait(`${visible}[0]===${JSON.stringify(order[0])}`);
+    // In one refresh, the focused row disappears and its neighbor becomes retry-only.
+    const firstHistory = JSON.stringify(row(first)+' .archive-history');
+    const secondCleanup = JSON.stringify(row(second)+' .archive-cleanup');
+    await js(`window.archiveFixtureRemoveFirst=true;window.fetch=async(url,opts)=>{
+      const response=await window.reorderArchiveFixture(url,opts);
+      if(url!=='/api/sessions/archived') return response;
+      const items=(await response.json()).filter(item=>!window.archiveFixtureRemoveFirst||item.id===${JSON.stringify(second)});
+      return new Response(JSON.stringify(items.map(item=>({...item,pendingDeletion:item.id===${JSON.stringify(second)}}))));
+    }; document.querySelector(${firstHistory}).focus(); true`);
+    const neighborGetsFocus = async () => {
+      await click('#archive-refresh');
+      await wait(`${visible}.length===1 && !document.querySelector(${secondCleanup}).hidden`);
+      assert.equal(await js(`document.activeElement.matches(${secondCleanup})`),true);
+    };
+    await neighborGetsFocus();
+    // Repeat with the neighbor already in the retry-only state before A disappears.
+    await js('window.archiveFixtureRemoveFirst=false; true');
+    await click('#archive-refresh');
+    await wait(`${visible}.length===2 && !document.querySelector(${secondCleanup}).hidden`);
+    await js(`document.querySelector(${firstHistory}).focus(); window.archiveFixtureRemoveFirst=true; true`);
+    await neighborGetsFocus();
+    await js('window.fetch=window.reorderArchiveFixture; true');
+    await click('#archive-refresh');
+    await wait(`${visible}.length===2`);
+    const button = row(first)+' .archive-delete';
+    const dialog = 'dialog.sidebar-action-dialog';
+    const confirm = dialog+' .p-btn-danger';
+    await js(`(()=>{const original=window.fetch.bind(window);window.archiveDeletes=0;
+      window.fetch=(url,opts)=>{if(url!==${JSON.stringify(deleteRoute(first))}||opts?.method!=='DELETE')return original(url,opts);
+        window.archiveDeletes++;
+        return window.archiveDeletes===1?Promise.resolve(new Response(null,{status:503})):
+          new Promise(resolve=>{window.finishArchiveDelete=()=>resolve(original(url,opts));});};})()`);
+    await js(`document.querySelectorAll('.toast-close').forEach(b=>b.click());document.querySelector(${JSON.stringify(button)}).focus()`);
+    await click(button);
+    await wait(`document.querySelector(${JSON.stringify(dialog)})?.open`);
+    assert.equal(await js('document.activeElement.textContent.includes("取消")'),true);
+    assert.match(await js(`document.querySelector('#sidebar-action-detail').textContent`),/归档检查.*不可撤销/);
+    assert.equal(await js(`(()=>{const row=document.querySelector(${JSON.stringify(button)}).closest('li');const d=document.querySelector(${JSON.stringify(dialog)});return row.scrollWidth<=row.clientWidth+1 && d.scrollWidth<=d.clientWidth+1 && d.getBoundingClientRect().right<=innerWidth;})()`),true);
+    const imageDir = process.env.ASHUB_ARCHIVE_TEST_SCREENSHOTS;
+    if (imageDir) fs.writeFileSync(path.join(imageDir,'archive-delete-confirm.png'),(await win.webContents.capturePage()).toPNG());
+    await js(`document.querySelector(${JSON.stringify(dialog)}).dispatchEvent(new Event('cancel',{cancelable:true}))`);
+    assert.equal(await js('archiveDeletes'),0);
+    assert.equal(await js(`document.activeElement.matches(${JSON.stringify(button)})`),true);
+    if (imageDir) fs.writeFileSync(path.join(imageDir,'archive-delete-list.png'),(await win.webContents.capturePage()).toPNG());
+    win.setContentSize(320, 780); await wait('innerWidth===320');
+    await click('#theme-toggle'); await wait(`document.documentElement.dataset.theme === 'dark'`);
+    await click(button);
+    assert.equal(await js(`(()=>{const d=document.querySelector(${JSON.stringify(dialog)});return d.open && d.scrollWidth<=d.clientWidth+1 && d.getBoundingClientRect().right<=innerWidth;})()`),true);
+    if (imageDir) fs.writeFileSync(path.join(imageDir,'archive-delete-dark.png'),(await win.webContents.capturePage()).toPNG());
+    await click(confirm);
+    await wait(`!document.querySelector(${JSON.stringify(dialog)}).open && document.querySelector(${JSON.stringify(row(first)+' .archive-row-error')}).textContent.includes('未能完成删除')`);
+    assert.equal(await js(visible+'.length'),2,'failed request must not remove the row');
+    await jsSecond(`document.querySelector(${JSON.stringify(row(first)+' .archive-history')}).click()`);
+    await wait(`!document.querySelector('#archive-preview').hidden`,jsSecond);
+    await jsSecond(`document.querySelector('#query').focus()`);
+    assert.equal(await jsSecond(`document.activeElement.id`),'query');
+    await click(button); await click(confirm); await click(confirm);
+    assert.equal(await js('archiveDeletes'),2,'repeated confirmation dispatched another DELETE');
+    await js('finishArchiveDelete(); true');
+    await wait(`${visible}.length===1 && !document.querySelector(${JSON.stringify(dialog)}).open`);
+    assert.deepEqual(await js(visible),[second]);
+    assert.equal(await js(`document.activeElement.closest('li')?.dataset.sessionId`),second);
+    await wait(`${visible}.length===1 && document.querySelector('#archive-preview').hidden`,jsSecond);
+    assert.equal(await jsSecond(`document.activeElement.id`),'query','remote deletion stole the composer focus');
+    assert.equal((await fetch(base+historyRoute(first))).status,404);
+    assert.equal((await remove(first,oldVersion)).status,404);
+    const archiveIndex = JSON.parse(fs.readFileSync(path.join(sessionsDir,'archived.json'),'utf8'));
+    assert.equal(first in archiveIndex,false);
+    for (const suffix of ['.meta.json','.jsonl','.replay.jsonl']) assert.equal(fs.existsSync(path.join(sessionsDir,first+suffix)),false);
+    assert.equal(fs.readFileSync(path.join(sessionsDir,`${first}.deleted`),'utf8'),'deleted\n','successful deletion retained conversation metadata');
+    assert.deepEqual(Object.keys(archiveIndex),[second]);
+    assert.equal(win.webContents.getURL(),before);
+    const groupAfter = (await api('/api/projects')).find(item=>item.id===group.id);
+    assert.deepEqual(groupAfter.sessionIds,[second]);
+    assert.deepEqual(groupAfter.pinnedSessionIds,[]);
+    assert.deepEqual((await api('/api/settings/network')).sessions,{[second]:false});
+    console.log('PASS archive-only permanent deletion: stale version, cancel, failure, duplicate click, focus, two-window invalidation and on-disk cleanup');
+
+    const secondButton = row(second)+' .archive-delete';
+    const retry = row(second)+' .archive-cleanup';
+    const secondRevision = (await api('/api/sessions/archived'))[0].revision;
+    // Simulate an indefinitely stalled reply without waiting the product's full deadline.
+    await js(`(()=>{const fetchNow=window.fetch.bind(window), timeout=AbortSignal.timeout; window.restoreTimeoutFixture=()=>{window.fetch=fetchNow;AbortSignal.timeout=timeout;};
+      AbortSignal.timeout=ms=>timeout.call(AbortSignal,ms===12000?25:ms);
+      window.fetch=(url,opts)=>url===${JSON.stringify(deleteRoute(second))}&&opts?.method==='DELETE'
+        ? new Promise((_,reject)=>opts.signal.addEventListener('abort',()=>reject(opts.signal.reason),{once:true}))
+        : fetchNow(url,opts);})()`);
+    await click(secondButton); await click(confirm);
+    await wait(`!document.querySelector(${JSON.stringify(dialog)}).open && document.querySelector(${JSON.stringify(row(second)+' .archive-row-error')}).textContent.includes('尚未确认删除结果')`);
+    await js('restoreTimeoutFixture()');
+    // While A waits in its dialog, B hits a failure *after* intent is on disk.
+    await find('归档夹具');
+    await click(secondButton);
+    blockedMarker = path.join(sessionsDir,`${second}.deleted`);
+    assert.equal((await remove(second,secondRevision)).status,500);
+    assert.equal(fs.existsSync(blockedMarker),false);
+    assert.equal((await api('/api/sessions/archived'))[0].pendingDeletion,true,'durable intent was lost when writing the marker failed');
+    assert.equal((await fetch(base+historyRoute(second))).status,404);
+    const blockedRestore = await fetch(base+'/api/sessions/unarchive',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:second})});
+    assert.equal(blockedRestore.status,409);
+    blockedMarker = '';
+    blockedCleanup = replay;
+    assert.equal((await remove(second,secondRevision)).status,500);
+    await wait(`!document.querySelector(${JSON.stringify(retry)}).hidden`,jsSecond);
+    await wait(`!document.querySelector(${JSON.stringify(retry)}).hidden`);
+    const [pending] = await api('/api/sessions/archived');
+    assert.equal(pending.pendingDeletion,true);
+    assert.equal(pending.revision,secondRevision);
+    assert.equal(pending.title,'另一条历史');
+    assert.equal(fs.existsSync(path.join(sessionsDir,`${second}.meta.json`)),false);
+    assert.equal((await fetch(base+historyRoute(second))).status,404);
+    await js(`document.querySelector(${JSON.stringify(dialog)}).dispatchEvent(new Event('cancel',{cancelable:true}))`);
+    assert.equal(await js(`document.activeElement.matches(${JSON.stringify(retry)})`),true);
+    await click('#archive-close'); await open(); await wait(`!document.querySelector(${JSON.stringify(retry)})?.hidden`);
+    assert.equal(await js(`document.querySelector(${JSON.stringify(row(second)+' .archive-restore')}).hidden`),true);
+    assert.equal(await js(`document.querySelector(${JSON.stringify(row(second)+' .archive-history')}).getAttribute('aria-disabled')`),'true');
+    blockedCleanup = '';
+    await click(retry); await click(confirm);
+    await wait(`${visible}.length===0 && !document.querySelector(${JSON.stringify(dialog)}).open`);
+    assert.equal(await js(`document.activeElement.id`),'archive-filter');
+    assert.equal(fs.existsSync(replay),false);
+    assert.deepEqual(await api('/api/sessions/archived'),[]);
+    console.log('PASS archive cleanup is retryable after reload and metadata removal; timeout releases the dialog and cross-window changes preserve focus');
   } finally { secondWin?.destroy(); win?.destroy(); await hub.shutdown(); }
 }).then(()=>{clearTimeout(watchdog);app.exit(0);},err=>{clearTimeout(watchdog);console.error(err);app.exit(1);});

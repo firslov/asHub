@@ -180,3 +180,30 @@
 .sa-reasoning { height: 28px; max-width: 100%; }
 .sa-model-row { flex-direction: column; align-items: stretch; gap: 8px; margin-top: 14px; padding-top: 14px; }
 .sa-model-select { flex: auto; width: 100%; }
+
+#sa-custom { margin-bottom: var(--space-3); padding-bottom: var(--space-3); border-bottom: 1px solid var(--border-light); }
+#sa-custom [hidden] { display: none; }
+.sa-custom-header, .sa-custom-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.sa-custom-header { justify-content: space-between; }
+.sa-custom-header h2, .sa-custom-form h3 { margin: 0; font-size: var(--fs-md); }
+.sa-custom-note, .sa-custom-status, .sa-custom-row p, .sa-custom-confirm {
+  margin: var(--space-2) 0; color: var(--text-dim); font-size: var(--fs-sm); overflow-wrap: anywhere;
+}
+.sa-custom-status:empty { margin: 0; }
+.sa-custom-list { list-style: none; margin: var(--space-2) 0 0; padding: 0; display: grid; gap: var(--space-2); }
+.sa-custom-row strong { min-width: 0; overflow-wrap: anywhere; }
+.sa-custom-row-title { display: flex; align-items: baseline; flex-wrap: wrap; gap: var(--space-2); }
+.sa-custom-origin { font-size: var(--fs-xs); color: var(--text-dim); border: 1px solid var(--border-light); border-radius: 999px; padding: 0 7px; }
+.sa-custom-write-scope { margin: var(--space-2) 0; font-size: var(--fs-sm); color: var(--text-dim); }
+.sa-custom-write-scope summary { cursor: pointer; }
+.sa-custom-write-scope pre { margin: var(--space-1) 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.sa-custom-form { display: grid; gap: var(--space-2); margin-top: var(--space-2); }
+.sa-custom-fields, .sa-custom-tools { margin: 0; padding: 0; min-width: 0; border: 0; }
+.sa-custom-fields { display: grid; gap: var(--space-2); }
+.sa-custom-fields label { display: grid; gap: var(--space-1); min-width: 0; font-size: var(--fs-sm); }
+.sa-custom-fields .p-input { box-sizing: border-box; width: 100%; min-width: 0; }
+.sa-custom-fields textarea { resize: vertical; }
+.sa-custom-limits { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(110px, 100%), 1fr)); gap: var(--space-2); }
+.sa-custom-tools { font-size: var(--fs-sm); }
+.sa-custom-tools div { display: grid; gap: var(--space-1); }
+.sa-custom-tools label { display: flex; align-items: center; gap: var(--space-1); overflow-wrap: anywhere; }

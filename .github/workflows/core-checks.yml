@@ -36,6 +36,7 @@ jobs:
         run: node scripts/release-version.cjs
       - run: npm ci
       - run: npm run check:core
+      - run: npm run test:debug-workflow
 
   desktop-ui:
     runs-on: macos-latest
@@ -66,3 +67,14 @@ jobs:
       - run: npm run test:browser:ui
       - run: npm run test:images:ui
       - run: npm run test:multi-machine:ui
+      # Keep the desktop suites on .nvmrc. The restricted Node CLI used by
+      # the macOS workflow tests needs the stable --test-isolation flag.
+      - name: Set up Node 24 for restricted workflow tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+      - name: Run macOS workflow tests
+        env:
+          # The test sandbox deliberately refuses the default macOS temp root.
+          TMPDIR: /private/var/tmp
+        run: npm run test:debug-workflow

@@ -2,16 +2,19 @@
 // Older reports need the original tool arguments to distinguish item labels
 // from arbitrary text (including quoted reports) in a child's findings.
 export function readSwarmOutcome(text, items) {
-  const report = /^Swarm \S+ \([^)]+\) finished: (\d+) succeeded, (\d+) failed, (?:(\d+) partial, )?(\d+) total\.(?:\r?\n|$)/.exec(text);
+  // The kernel prefixes persisted error results, including all-partial swarms.
+  const report = /^(?:Error: )?Swarm \S+ \([^)]+\) finished: (\d+) succeeded, (\d+) failed, (?:(\d+) partial, )?(\d+) total\.(?:\r?\n|$)/.exec(text);
   if (!report) return { failed: 0, degraded: null };
   const done = Number(report[1]), failed = Number(report[2]), total = Number(report[4]);
   const unknown = { failed, degraded: null };
-  if (total < 2 || total > 16 || done + failed !== total) return unknown;
+  if (total < 2 || total > 16) return unknown;
   if (report[3] !== undefined) {
     const degraded = Number(report[3]);
-    return degraded <= done ? { failed, degraded } : unknown;
+    // Older explicit reports included partial members in `succeeded`.
+    const consistent = done + failed + degraded === total || (done + failed === total && degraded <= done);
+    return consistent ? { failed, degraded } : unknown;
   }
-  if (!Array.isArray(items) || items.length !== total) return unknown;
+  if (done + failed !== total || !Array.isArray(items) || items.length !== total) return unknown;
   const lines = text.slice(report[0].length).split(/\r?\n/);
   const marks = [];
   let previous = -1;

@@ -28,7 +28,7 @@ Available for **macOS (Apple Silicon / Intel), Windows x64 and Linux x64**. The 
 | Sessions & projects | Create and delete conversations within projects; sort sessions by recent activity, search, pin, archive and restore history |
 | Conversation collaboration | Send tasks, follow receipts, supplement work and surface blockers to the coordinator; optional Git worktrees isolate changes |
 | Readable execution | Replies and progress first; thinking and tool output stay in expandable details |
-| Tasks & subagents | Task progress and five specialists: plan, explore, review, research and implement; configurable models and budgets |
+| Tasks, subagents & workflows | Task progress, built-in and [custom subagents](docs/custom-subagents.md), and [Python workflows](docs/python-workflows.md) that orchestrate isolated roles |
 | Models & context | Codex sign-in, model search and native thinking levels; inspect context and reported cache usage |
 | Reviewable actions | Permission prompts, change previews, session-wide approval and background notifications |
 | Project tools | PTY terminals, file browsing, image input, inline image previews and a skills marketplace |

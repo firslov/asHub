@@ -150,6 +150,11 @@ document.addEventListener("keydown", (ev) => {
   ev.stopImmediatePropagation();
 }, true);
 const sidebarResize = document.getElementById("sidebar-resize");
+const syncSidebarWidth = () => {
+  const width = Number.parseFloat(window.getComputedStyle?.(app).getPropertyValue("--sidebar-w") ?? "");
+  if (Number.isFinite(width)) sidebarResize?.setAttribute("aria-valuenow", String(width));
+};
+window.matchMedia?.("(min-width: 701px) and (max-width: 1100px)")?.addEventListener?.("change", syncSidebarWidth);
 
 const setSidebarWidth = (w) => {
   const clamped = Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, w));
@@ -162,6 +167,7 @@ try {
   const stored = parseInt(localStorage.getItem(LS_SIDEBAR_W) ?? "", 10);
   if (Number.isFinite(stored)) setSidebarWidth(stored);
 } catch {}
+syncSidebarWidth();
 
 sidebarResize?.addEventListener("mousedown", (ev) => {
   if (app.classList.contains("sidebar-collapsed")) return;
@@ -198,8 +204,7 @@ sidebarResize?.addEventListener("keydown", (ev) => {
 });
 sidebarResize?.addEventListener("dblclick", () => {
   app.style.removeProperty("--sidebar-w");
-  const width = document.getElementById("sidebar")?.getBoundingClientRect().width;
-  if (width) sidebarResize?.setAttribute("aria-valuenow", String(Math.round(width)));
+  syncSidebarWidth();
   try { localStorage.removeItem(LS_SIDEBAR_W); } catch {}
 });
 

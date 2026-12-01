@@ -81,7 +81,7 @@
   animation: chrome-conn-pulse 1.6s var(--ease-in-out) infinite;
 }
 
-/* Failed: warm warning tone, static — the label invites the retry click */
+/* Failed: warm warning tone with a separate Retry action. */
 .live-dot.failed {
   background: var(--warning);
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--warning) 40%, transparent);
@@ -93,9 +93,16 @@
   50%      { opacity: 1; }
 }
 
-/* Status text carries the same semantics as the dot */
+/* Keep failures announced without adding a second visible item beside Retry. */
 .live-dot.reconnecting + .live-status { color: var(--amber); }
-.live-dot.failed + .live-status { color: var(--warning); }
+.live-dot.failed + .live-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
 
 .live-status {
   font-size: var(--fs-xs);
@@ -118,10 +125,33 @@
               color var(--dur-fast) var(--ease-out-expo);
 }
 
-.version-label:hover {
-  background: var(--bg3);
-  border-color: var(--border-mid);
-  color: var(--text-dim);
+#version-label {
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+#version-label[data-ui-version-show="false"],
+#version-label:not(:has(.version-label:not([hidden]))),
+#version-label .version-label[hidden],
+.connection-retry[hidden] { display: none; }
+
+.connection-retry {
+  flex-shrink: 0;
+  padding: 0 0.25rem;
+  min-height: 24px;
+  border: 0;
+  background: transparent;
+  color: var(--warning);
+  font: inherit;
+  font-size: var(--fs-xs);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.connection-retry:focus-visible,
+#version-update:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .version-label.has-update {
@@ -134,8 +164,6 @@
   background: var(--accent-soft);
   color: var(--accent-dim);
 }
-
-.version-label.up-to-date { color: var(--text-faint); }
 
 .version-label.checking {
   color: var(--text-faint);
@@ -731,13 +759,20 @@
 .quick-create-modal { border-radius: var(--radius-lg); padding: 24px; }
 .quick-create-modal input { min-height: 38px; }
 
-/* Drawers overlay on smaller windows rather than crushing the conversation. */
+/* Use the workspace after sidebar and toolbar sizing, in the same layout pass.
+   Dock only if the 380px panel, 360px conversation and two .75rem gutters fit. */
+.app > .main { container: drawer-workspace / inline-size; }
+@container drawer-workspace (width < calc(740px + 1.5rem)) {
+  .app > .main .live-wrap { --drawer-reserve: 0px; --drawer-gutter: 0px; }
+}
+.app.config-open > .main .live-wrap {
+  padding-right: calc(var(--drawer-gutter) + var(--drawer-reserve));
+}
 @media (min-width: 701px) and (max-width: 1100px) {
   .app:not(.sidebar-collapsed) { --sidebar-w: 240px; }
 }
 @media (max-width: 900px) {
-  .app:is(.ctx-open, .files-open, .archive-open, .tree-open, .sa-open) .live-wrap .terminal,
-  .app:has(:is(#config-overlay, #skills-overlay, #prompt-overlay):not([hidden])) .live-wrap .terminal { margin-right: 0; }
+  .app { --drawer-reserve: 0px; --drawer-gutter: 0px; }
   .p-drawer { width: min(380px, calc(100vw - var(--toolbar-w) - 20px)); }
 }
 @media (max-width: 700px) {
@@ -793,3 +828,13 @@
 .session-tab-action:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .session-tab-proxy[data-enabled="true"] { color: var(--accent); opacity: .85; }
 .session-tab-action svg { pointer-events: none; }
+
+@media (max-width: 480px) {
+  /* Keep the active conversation identifiable when both recovery controls
+     need room. The wordmark remains on the welcome screen and at rest. */
+  .title-bar:has(#session-tabs .session-tab.active):has(#connection-retry:not([hidden])):has(#version-update:not([hidden])) {
+    & .title-brand { display: none; }
+    & .session-tabs { margin-inline: 2px; }
+    & .session-tab { gap: 2px; padding-inline: 6px 4px; }
+  }
+}

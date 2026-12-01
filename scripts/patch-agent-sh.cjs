@@ -2,6 +2,7 @@
 // Apply the compatibility deltas still needed with the pinned kernel release.
 const fs = require('node:fs');
 const path = require('node:path');
+const hunks = require('./patch-kernel-hunks.cjs');
 const patch = require('./patches/codex-windows-login.json');
 function apply(root = path.resolve(__dirname, '../node_modules/agent-sh'), spec = patch, label = 'Codex Windows login') {
   // Validate every target before touching any file. Unknown upstream code must
@@ -16,12 +17,10 @@ function apply(root = path.resolve(__dirname, '../node_modules/agent-sh'), spec 
       throw new Error(`Cannot apply ${label} patch to ${relative}; review the kernel update.`);
     }
     return { file, source: source.replace(from, after) };
-  });
-  for (const update of updates) if (update) fs.writeFileSync(update.file, update.source);
-  return updates.filter(Boolean).length;
+  }).filter(Boolean);
+  return hunks.publishUpdates(updates, label);
 }
 function applyAll(project = path.resolve(__dirname, '..'), kernel = path.join(project, 'node_modules/agent-sh')) {
-  const hunks = require('./patch-kernel-hunks.cjs');
   return require('./patch-integration-kernel.cjs').configure(project, kernel, () => {
     const count = apply(kernel);
     hunks.apply(kernel, require('./patches/provider-refresh.json'), 'provider refresh');
@@ -30,7 +29,9 @@ function applyAll(project = path.resolve(__dirname, '..'), kernel = path.join(pr
     hunks.apply(kernel, require('./patches/openrouter-catalog-lifecycle.json'), 'OpenRouter catalog lifecycle');
     hunks.apply(kernel, require('./patches/codex-summary-boundaries.json'), 'Codex summary boundaries');
     hunks.apply(kernel, require('./patches/subagent-request-retry.json'), 'subagent request retry');
+    hunks.apply(kernel, require('./patches/model-stream-retry-owner.json'), 'model stream retry owner');
     hunks.apply(kernel, require('./patches/tool-cancel-settlement.json'), 'tool cancel settlement');
+    hunks.apply(kernel, require('./patches/shell-exit-cleanup.json'), 'Shell exit cleanup');
     return count;
   });
 }

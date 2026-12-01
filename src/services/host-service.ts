@@ -288,7 +288,12 @@ export function createHostAccess(sourceId: string, runtime: HostServiceRuntime):
         }
       } };
   };
-  return { catalog, execute: (request, approve, signal) => {
+  const workflowScope = (signal?: AbortSignal) => {
+    signal?.throwIfAborted(); source();
+    const group = projects.list().find(p => p.sessionIds.includes(sourceId));
+    return { currentId: sourceId, currentProjectId: group?.id ?? null, projects: group ? [group] : [] };
+  };
+  return { catalog, workflowScope, execute: (request, approve, signal) => {
     source();
     const signals = [opts.signal, signal].filter((s): s is AbortSignal => !!s);
     const combined = signals.length ? AbortSignal.any(signals) : undefined;

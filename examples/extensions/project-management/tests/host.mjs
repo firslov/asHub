@@ -6,6 +6,61 @@ import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import activate from "../index.mjs";
+
+for (const [label, receipt, numbered] of [
+  ["legacy host", false, false],
+  ["receipt-only host", true, false],
+  ["numbered-dispatch host", true, true],
+]) {
+  test(`${label} advertises only supported dispatch and recovery`, () => {
+    const tools = new Map(), instructions = new Map();
+    const handlers = ["ashub:collaboration:wait", "ashub:collaboration:deliver",
+      ...(receipt ? ["ashub:collaboration:dispatch-receipt"] : []),
+      ...(numbered ? ["tool:execute", "tool:conversation_send"] : []),
+    ];
+    activate({
+      list: () => handlers,
+      agent: {
+        registerTool: tool => tools.set(tool.name, tool),
+        registerInstruction: (name, text) => instructions.set(name, text),
+        getTools: () => [...tools.values()],
+      },
+    });
+    const brief = tools.get("project_work_brief");
+    const guide = instructions.get("project-work");
+    assert.match(brief.description, /conversation_send/);
+    assert.equal(tools.has("project_work_dispatch"), numbered);
+    assert.equal(Object.hasOwn(brief.input_schema.properties, "compact"), numbered);
+    assert.equal(brief.description.includes("project_work_dispatch"), numbered);
+    assert.equal(guide.includes("project_work_dispatch"), numbered);
+    const link = tools.get("project_work_link");
+    if (!receipt) assert.match(link.description, /无法核实或补登记.*升级宿主/);
+    for (const text of [guide, brief.description]) {
+      assert.match(text, /receipt_pending.*勿.*重发/);
+      assert.equal(text.includes("project_work_link"), receipt);
+      if (!receipt) assert.match(text, /project_work_status.*原始 conversation_send 回执/);
+    }
+    assert.equal(guide.includes("requestKey"), receipt && !numbered);
+  });
+}
+
+test("step history offset is optional and uses the returned cursor", () => {
+  let status;
+  activate({
+    list: () => ["ashub:collaboration:wait", "ashub:collaboration:deliver"],
+    agent: {
+      registerTool: tool => { if (tool.name === "project_work_status") status = tool; },
+      registerInstruction() {},
+    },
+  });
+  const { properties, required } = status.input_schema;
+  assert.equal(properties.historyOffset.type, "integer");
+  assert.equal(properties.historyOffset.minimum, 0);
+  assert(!required.includes("historyOffset"));
+  assert.match(status.description, /nextHistoryOffset/);
+});
+
 const root = process.env.ASHUB_TEST_ROOT;
 test(
   "real session plugin loader, kernel send events, host receipts and coordinator restart",
@@ -183,6 +238,37 @@ test(
       assert.deepEqual(await fresh("project_work_link", { ...base, work: "recover", attempt: pending.attempt }), { taskId: recovered.taskId });
       assert.equal((await fresh("conversation_send", pending.send)).taskId, recovered.taskId);
       assert.equal(sent, 2);
+      await fresh("project_work_plan", {
+        work: "compact", goal: "Only the recipient needs to see this text", steps: [
+          { id: "a", member: "member", output: "output.md", criteria: "verified" },
+        ],
+      });
+      const compactBase = { ...base, work: "compact" };
+      const brief = await fresh("project_work_brief", { ...compactBase, compact: true });
+      assert.deepEqual(Object.keys(brief), ["attempt"]);
+      assert.equal(sent, 2);
+      const unrecovered = await fresh("project_work_link", { ...compactBase, attempt: brief.attempt });
+      assert.equal(unrecovered.state, "receipt_pending");
+      const sendByRef = { ...compactBase, attempt: brief.attempt };
+      const receipt = await fresh("project_work_dispatch", sendByRef);
+      assert.equal(tasks.get(receipt.taskId).dispatch.requestKey, brief.attempt);
+      assert.match(tasks.get(receipt.taskId).message, /Only the recipient needs to see this text/);
+      assert.deepEqual(await fresh("project_work_dispatch", sendByRef), receipt);
+      assert.equal(sent, 3);
+      await fresh("project_work_plan", {
+        work: "one-call", goal: "One dispatch attempt", steps: [
+          { id: "a", member: "member", output: "a.md", criteria: "verified" },
+          { id: "b", member: "member", output: "b.md", criteria: "verified", dependsOn: ["a"] },
+        ],
+      });
+      const oneCall = { ...base, work: "one-call" };
+      await assert.rejects(fresh("project_work_dispatch", { ...oneCall, step: "b" }), /前置步骤尚未验收/);
+      const oneReceipt = await fresh("project_work_dispatch", oneCall);
+      assert.equal(tasks.get(oneReceipt.taskId).dispatch.requestKey, oneReceipt.attempt);
+      assert(!JSON.stringify(oneReceipt).includes("b.md"));
+      const duplicate = await fresh("project_work_dispatch", oneCall);
+      assert.equal(duplicate.taskId, oneReceipt.taskId);
+      assert.equal(sent, 4);
     } finally {
       for (const stop of runtimes) stop();
       fs.rmSync(dir, { recursive: true, force: true });

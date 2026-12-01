@@ -8,15 +8,23 @@ if (api?.browserStatus) {
   const main = document.querySelector('.app > .main');
   const pane = document.createElement('aside');
   pane.className = 'browser-pane';
+  pane.id = 'conversation-browser-pane';
   pane.hidden = true;
   pane.innerHTML =
-    '<div class="browser-divider" role="separator" aria-orientation="vertical" tabindex="0"></div><header><div class="browser-switch"><button type="button" class="browser-chat"></button><button type="button" class="browser-web"></button></div><button type="button" class="browser-back">‹</button><button type="button" class="browser-forward">›</button><span class="browser-origin" dir="ltr"></span><span class="browser-owner"><span class="browser-controller" hidden></span><button type="button" class="browser-mode"></button></span><button type="button" class="browser-close">×</button></header><div class="browser-viewport"></div>';
+    '<div class="browser-divider" role="separator" aria-orientation="vertical" tabindex="0"></div><header><div class="browser-switch"><button type="button" class="browser-chat"></button><button type="button" class="browser-web"></button></div><button type="button" class="browser-back">‹</button><button type="button" class="browser-forward">›</button><span class="browser-origin" dir="ltr"></span><span class="browser-owner"><span class="browser-controller" hidden></span><button type="button" class="browser-mode"></button></span><button type="button" class="browser-keep" aria-pressed="false"></button><button type="button" class="browser-close">×</button></header><div class="browser-viewport"></div>';
   main.after(pane);
+  const restore = document.createElement('button');
+  restore.type = 'button';
+  restore.className = 'browser-restore';
+  restore.hidden = true;
+  restore.setAttribute('aria-controls', pane.id);
+  (document.querySelector('.title-bar .bar-right') ?? document.querySelector('.title-bar')).prepend(restore);
   const back = pane.querySelector('.browser-back'),
     forward = pane.querySelector('.browser-forward');
   const origin = pane.querySelector('.browser-origin'),
     mode = pane.querySelector('.browser-mode');
   const close = pane.querySelector('.browser-close'),
+    keep = pane.querySelector('.browser-keep'),
     viewport = pane.querySelector('.browser-viewport');
   let session = '',
     state = null,
@@ -26,7 +34,7 @@ if (api?.browserStatus) {
   const divider = pane.querySelector('.browser-divider');
   const chat = pane.querySelector('.browser-chat'), web = pane.querySelector('.browser-web');
   const keyRatio = 'ash.browser.width-ratio';
-  let ratio = 0.42, selected = 'chat', dragging = false;
+  let ratio = 0.42, selected = 'chat', dragging = false, lastPointer = null;
   try {
     const saved = Number(localStorage.getItem(keyRatio));
     if (saved > 0 && saved < 1) ratio = saved;
@@ -44,6 +52,7 @@ if (api?.browserStatus) {
     if (event.button !== 0) return;
     event.preventDefault();
     dragging = true;
+    lastPointer = event.pointerId;
     divider.focus(); divider.setPointerCapture(event.pointerId);
     pane.classList.add('resizing');
     layout();
@@ -52,7 +61,7 @@ if (api?.browserStatus) {
     if (dragging) sizePage(pane.getBoundingClientRect().right - event.clientX);
   };
   divider.onlostpointercapture = () => {
-    dragging = false; pane.classList.remove('resizing'); saveRatio(); layout();
+    lastPointer = null; dragging = false; pane.classList.remove('resizing'); saveRatio(); layout();
   };
   divider.onpointerup = event => {
     if (!divider.hasPointerCapture(event.pointerId)) return;
@@ -76,8 +85,9 @@ if (api?.browserStatus) {
     );
   function layout() {
     frame = 0;
-    const total = state ? available() : 0;
-    const compact = !!state && total < minPage + minChat;
+    const visible = !!state && !state.collapsed;
+    const total = visible ? available() : 0;
+    const compact = visible && total < minPage + minChat;
     const pending = !!main.querySelector('session-view:not([hidden]) .permission-card:not(.decided)');
     const needsApprovalFocus = compact && pending && selected === 'web';
     if (needsApprovalFocus) selected = 'chat';
@@ -93,7 +103,7 @@ if (api?.browserStatus) {
     if (needsApprovalFocus && (document.activeElement === document.body || pane.contains(document.activeElement))) {
       chat.focus({ preventScroll: true });
     }
-    if (state && !compact) {
+    if (visible && !compact) {
       const width = Math.round(clampPage(total * ratio, total));
       main.parentElement.style.setProperty('--browser-width', width+'px');
       divider.setAttribute('aria-valuemin', String(minPage));
@@ -102,7 +112,7 @@ if (api?.browserStatus) {
     }
     const r = viewport.getBoundingClientRect();
     const bounds =
-      state && !dragging && !document.hidden && !obstructed()
+      visible && !dragging && !document.hidden && !obstructed()
         && (!compact || (selected === 'web' && !document.querySelector('.update-card,.toast'))) && r.width > 1 && r.height > 1
         ? { x: r.x, y: r.y, width: r.width, height: r.height }
         : null;
@@ -116,7 +126,7 @@ if (api?.browserStatus) {
     }
   }
   const schedule = () => {
-    if (state && !frame) frame = requestAnimationFrame(layout);
+    if (state && !state.collapsed && !frame) frame = requestAnimationFrame(layout);
   };
   const observer = new MutationObserver(schedule);
   const resize = new ResizeObserver(schedule);
@@ -125,9 +135,19 @@ if (api?.browserStatus) {
       ++controlIntent;
       mode.disabled = false;
     }
+    const focusRestore = next?.collapsed && pane.contains(document.activeElement);
+    const focusPane = next && !next.collapsed && document.activeElement === restore;
     state = next;
-    pane.hidden = !state;
-    main.classList.toggle('with-browser-pane', !!state);
+    const visible = !!state && !state.collapsed;
+    if (!visible) {
+      selected = 'chat';
+      if (lastPointer !== null && divider.hasPointerCapture(lastPointer)) divider.releasePointerCapture(lastPointer);
+      dragging = false;
+      pane.classList.remove('resizing');
+    }
+    pane.hidden = !visible;
+    restore.hidden = !state?.collapsed;
+    main.classList.toggle('with-browser-pane', visible);
     observer.disconnect();
     resize.disconnect();
     if (state) {
@@ -147,6 +167,12 @@ if (api?.browserStatus) {
       mode.setAttribute('aria-pressed', String(state.manual));
       close.title = close.ariaLabel = zh ? '关闭网页并撤销授权' : 'Close page and revoke access';
       pane.ariaLabel = zh ? '会话浏览器' : 'Conversation browser';
+      keep.textContent = zh ? '保留网页' : 'Keep open';
+      keep.setAttribute('aria-pressed', String(!!state.keepOpen));
+      restore.textContent = zh ? '网页' : 'Web';
+      restore.title = restore.ariaLabel = zh ? '恢复网页：' + state.origin : 'Restore web page: ' + state.origin;
+    }
+    if (visible) {
       resize.observe(viewport); resize.observe(main); resize.observe(main.parentElement);
       observer.observe(document.body, {
         subtree: true,
@@ -157,6 +183,8 @@ if (api?.browserStatus) {
     }
     lastLayout = '';
     layout();
+    if (focusRestore) restore.focus({ preventScroll: true });
+    if (focusPane) keep.focus({ preventScroll: true });
   }
   async function sync(id) {
     const stamp = ++generation;
@@ -191,6 +219,12 @@ if (api?.browserStatus) {
     }
   };
   close.onclick = () => api.browserControl(session, 'close', state?.pageId);
+  keep.onclick = () => api.browserControl(session, 'keep-open', state?.pageId);
+  restore.onclick = () => {
+    if (!state?.collapsed) return;
+    selected = 'web';
+    api.browserControl(session, 'expand', state.pageId);
+  };
   effect(() => {
     const id = activeSessionId.value;
     lang.value;

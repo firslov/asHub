@@ -43,6 +43,16 @@ test('unified search ranks exact names and matches normalized Windows directorie
   assert.equal(hits.projects[0].id,'p2'); assert.equal(hits.sessions[0].id,'a33333333');
   assert.equal(findSidebarItems(groups,chats,'Ｃ:/WORKSPACE/IOS').projects[0].id,'p2');
 });
+test('unified search preserves literal backslashes in titles and project names',()=>{
+  const {findSidebarItems}=setupUnified();
+  const name='Parser\\UI', title='Fix src\\parser';
+  const projects=[{id:'p',name,cwd:'/fixture',sessionIds:['s']}];
+  const sessions=[{instanceId:'s',title,cwd:'/fixture'}];
+  assert.equal(findSidebarItems(projects,sessions,title).sessions[0]?.id,'s');
+  const hits=findSidebarItems(projects,sessions,name);
+  assert.equal(hits.projects[0]?.id,'p');
+  assert.equal(hits.sessions[0]?.id,'s');
+});
 test('an open search disambiguates a newly colliding directory and removes stale detail',()=>{
   const r=setupUnified();
   const one={instanceId:'aaaaaaa1',title:'周报',cwd:'/team-one/shared/notes'};

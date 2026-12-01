@@ -167,6 +167,67 @@ const path=require('node:path'),assert=require('node:assert/strict');
    assert.match(preview.input,/原始参数/);assert.match(preview.result,/结果证据/);assert.match(preview.label,/精简预览/);
    console.log(`PASS WebKit ${theme}: touch disclosure, live coalescing, inert payload, compact preview visibility, layout`);
   }
+  for(const [width,theme,grouped] of [[320,'light',false],[390,'dark',true]]){
+   await page.setViewportSize({width,height:720});
+   await page.evaluate(({theme,grouped})=>{
+    resetMessages();document.documentElement.dataset.theme=theme;
+    const emit=(name,payload={})=>frame({meta:{name},payload});
+    const add=(n,start,end)=>{
+     emit('agent:processing-start');
+     for(let i=start;i<end;i++){
+      const toolCallId=`digest-${i}`;
+      const command=i===0;
+      emit('agent:tool-started',{toolCallId,name:command?'bash':'read_file',rawInput:command
+       ? {description:'检查工作区',command:'git status --short -- very/long/fixture/path'} : {path:`tests/very/long/fixture/path/${i}`}});
+      if(grouped||i!==7)emit('agent:tool-completed',{toolCallId,exitCode:i===6?1:0,rawOutput:`evidence-${i}`});
+     }
+     if(n)emit('agent:processing-done');
+    };
+    if(grouped){add(true,0,4);add(true,4,8);}else add(false,0,8);
+   },{theme,grouped});
+   const outer=page.locator(grouped?'.record-group':'.detail');
+   await outer.locator(':scope > summary').tap();
+   const header=page.locator('.diagnostic-digest:visible');
+   const toggle=header.getByRole('button');
+   await toggle.waitFor();
+   assert.equal(await header.count(),1,'merged record phases must share the same preview budget');
+   assert.match(await header.innerText(),/8 条工具调用 · 1 条需留意/);
+   assert.equal((await header.innerText()).includes('1 条进行中'),!grouped);
+   const visible=page.locator('.tool-step:visible');
+   assert.equal(await visible.count(),4);
+   assert.equal(await page.locator('.tool-step[data-state=incomplete]:visible .step-status').innerText(),'未完成');
+   assert.equal(await visible.first().locator('.step-hint').textContent(),'检查工作区');
+   assert(await visible.first().locator('.step-status').evaluate(n=>n.getBoundingClientRect().width<=1));
+   assert(await toggle.evaluate(n=>n.getBoundingClientRect().height>=44));
+   assert(await page.evaluate(()=>document.documentElement.scrollWidth===innerWidth));
+   if(process.env.ASHUB_VISUAL_DIR)await outer.screenshot({path:path.join(process.env.ASHUB_VISUAL_DIR,`diagnostic-digest-${width}.png`)});
+   await toggle.tap();
+   assert.equal(await toggle.getAttribute('aria-expanded'),'true');
+   assert.equal(await visible.count(),8);
+   assert.deepEqual(await visible.locator('.step-hint').allTextContents(),['检查工作区',...Array.from({length:7},(_,i)=>`tests/very/long/fixture/path/${i+1}`)]);
+   await visible.nth(4).locator('summary').first().tap();
+   assert.match(await visible.nth(4).locator('.step-content').innerText(),/evidence-4/);
+   await toggle.tap();
+   assert.equal(await toggle.getAttribute('aria-expanded'),'false');
+   assert.equal(await visible.count(),4);
+   assert.equal(await page.locator('.tool-step[open]').count(),0);
+   if(!grouped){
+    await visible.first().locator(':scope > summary').tap();
+    await page.evaluate(()=>{
+     for(let i=8;i<11;i++){
+      const toolCallId=`digest-${i}`;
+      frame({meta:{name:'agent:tool-started'},payload:{toolCallId,name:'bash'}});
+      frame({meta:{name:'agent:tool-completed'},payload:{toolCallId,exitCode:1}});
+     }
+    });
+    assert.match(await header.innerText(),/11 条工具调用 · 4 条需留意/);
+    assert.equal(await visible.count(),5,'do not hide a result the user is reading when new failures arrive');
+    assert.match(await page.locator('.tool-step[open] .step-content').innerText(),/git status --short/);
+    await toggle.tap();await toggle.tap();
+    assert.equal(await visible.count(),4,'explicitly returning to the preview closes non-preview rows');
+   }
+  }
+  console.log('PASS WebKit 320/390px: compact tool lists, one merged budget, noteworthy calls, ordered complete view and per-call evidence');
   const childResults=[
    {subagentId:'cancelled',cancelled:true,result:'未完成的工作 '.repeat(300)},
    {subagentId:'partial',degraded:'iterations',result:'阶段发现'},

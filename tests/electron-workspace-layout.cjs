@@ -129,7 +129,9 @@ app.whenReady().then(async () => {
     });
     let rejectHandoff = false;
     ipcMain.on('desktop:browser-control', (_e, id, action, pageId) => { if (!rejectHandoff) pages.control(id, action, pageId); });
+    let updateChecks = 0;
     ipcMain.handle('get-update-mode', () => ({ manual: true }));
+    ipcMain.handle('check-for-update', () => { updateChecks++; return { available: false }; });
     ipcMain.handle('desktop:background:get', () => ({ enabled: false }));
     ipcMain.handle('desktop:background:set', () => ({ enabled: false }));
     ipcMain.handle('focus-window', () => {});
@@ -179,9 +181,10 @@ app.whenReady().then(async () => {
       await sleep(400);
       fs.mkdirSync(output, { recursive: true });
       // WebContents capture omits native child views. Composite their actual pixels at native bounds.
-      const shot = await win.webContents.capturePage(),
-        size = shot.getSize();
-      let bitmap = shot.toBitmap({ scaleFactor: 1 });
+      const size = await js('({width: innerWidth, height: innerHeight})');
+      const captureBitmap = async () => (await win.webContents.capturePage()).resize(size).toBitmap({ scaleFactor: 1 });
+      let bitmap = await captureBitmap();
+      assert.equal(bitmap.length, size.width * size.height * 4, 'screenshot geometry matches CSS pixels');
       if (name === 'home') {
         await js("Promise.all(document.getAnimations().filter(a => a.effect?.getComputedTiming().endTime < Infinity).map(a=>a.finished.catch(()=>{}))).then(()=>true)");
         const titleGreen = await js("Number(getComputedStyle(document.querySelector('.welcome-title')).color.match(/[0-9.]+/g)[1])");
@@ -189,7 +192,7 @@ app.whenReady().then(async () => {
         const title = await js("document.querySelector('.welcome-title').getBoundingClientRect().toJSON()");
         await until(async () => {
           win.webContents.invalidate();
-          bitmap = (await win.webContents.capturePage()).toBitmap({scaleFactor: 1});
+          bitmap = await captureBitmap();
           let min = 255, max = 0;
           for (let y = Math.ceil(title.top); y < title.bottom; y++) {
             for (let x = Math.ceil(title.left); x < title.right; x++) {
@@ -310,6 +313,88 @@ app.whenReady().then(async () => {
         await theme(mode);
         await capture('chat-' + width + '-' + mode);
       }
+    }
+    const keyboard = (keyCode) => {
+      win.webContents.sendInputEvent({type:'keyDown', keyCode});
+      if (keyCode === 'Enter') win.webContents.sendInputEvent({type:'char', keyCode:'\r'});
+      win.webContents.sendInputEvent({type:'keyUp', keyCode});
+    };
+    async function checkSettingsDrawers() {
+      await js(`document.querySelector('.app').classList.remove('sidebar-collapsed')`);
+      const terminalWidth = () => js(`document.querySelector('.live-wrap .terminal').getBoundingClientRect().width`);
+      await js(`import('/js/config-panel.js').then(()=>true)`);
+      for (const width of [900, 901, 960, 1100, 1440]) {
+        await resize(width);
+        await js(`document.querySelector('#sidebar-resize').focus()`);
+        keyboard('End');
+        await until(() => js(`document.querySelector('#sidebar-resize').getAttribute('aria-valuenow')==='480' &&
+          Math.abs(document.querySelector('#sidebar').getBoundingClientRect().width - 480) < 0.5`), 'wide sidebar from keyboard');
+        const closed = await terminalWidth();
+        await js(`document.querySelector('#config-toggle').focus()`);
+        keyboard('Enter');
+        let layout;
+        await until(async () => {
+          layout = await js(`(() => {
+            const drawer = document.querySelector('#config-overlay');
+            const terminal = document.querySelector('.live-wrap .terminal');
+            const style = getComputedStyle(terminal.closest('.live-wrap'));
+            return { hidden: drawer.hidden, focus: document.activeElement.id,
+              width: terminal.getBoundingClientRect().width, workspace: terminal.closest('.main').clientWidth,
+              reserve: style.getPropertyValue('--drawer-reserve').trim(), paddingRight: style.paddingRight };
+          })()`);
+          if (layout.hidden || layout.focus !== 'config-close') return false;
+          return width < 1440 ? Math.abs(layout.width - closed) < 2
+            : layout.width >= 360 && closed - layout.width >= 370;
+        }, `Settings opens by keyboard and ${width < 1440 ? 'overlays' : 'docks'} at ${width}`).catch(err => {
+          throw Error(`${err.message}; before=${closed}; after=${JSON.stringify(layout)}`);
+        });
+        assert(await js(`(()=>{const r=document.querySelector('#config-overlay').getBoundingClientRect();return r.left>=0 && r.right<=innerWidth;})()`));
+        if (width === 960 || width === 1440) await capture('settings-' + width + '-dark');
+        if (width === 960) await js(`document.querySelector('#config-close').click()`);
+        else keyboard('Escape');
+        await until(() => js(`document.querySelector('#config-overlay').hidden && document.activeElement.id==='config-toggle'`), 'Settings returns focus');
+        assert.equal(await js(`localStorage.getItem('ash.sidebar-width')`), '480');
+      }
+      // Resizing the workspace via the tool rail must update the open drawer in
+      // the same layout pass, without waiting for a ResizeObserver callback.
+      await resize(1360);
+      await until(() => js(`document.querySelector('.main').clientWidth === 1360 - 480 - 52`), 'compact rail workspace at the docking boundary');
+      // The assertions above cover rendered geometry and keyboard focus.
+      // Here, check the CSS decision itself before any observer could run.
+      const rail = await js(`(async () => {
+        const { setConfigOpen } = await import('/js/config-panel.js');
+        const drawer = document.querySelector('#config-overlay');
+        const labels = document.querySelector('#rail-labels-toggle');
+        const terminal = document.querySelector('.live-wrap .terminal');
+        const measure = () => {
+          const style = getComputedStyle(terminal.closest('.live-wrap'));
+          return { railWidth: labels.closest('#toolbar').offsetWidth, hidden: drawer.hidden,
+            cssReserve: style.getPropertyValue('--drawer-reserve').trim() };
+        };
+        void setConfigOpen(true);
+        try {
+          const docked = measure();
+          labels.click();
+          const overlaid = measure();
+          labels.click();
+          return { docked, overlaid, redocked: measure() };
+        } finally { void setConfigOpen(false); }
+      })()`);
+      assert(!rail.docked.hidden && rail.docked.railWidth === 52 && rail.docked.cssReserve !== '0px' &&
+        !rail.overlaid.hidden && rail.overlaid.railWidth === 160 && rail.overlaid.cssReserve === '0px' &&
+        !rail.redocked.hidden && rail.redocked.railWidth === 52 && rail.redocked.cssReserve === rail.docked.cssReserve,
+      JSON.stringify(rail));
+      await resize(1440);
+      await js(`document.querySelector('#sidebar-resize').dispatchEvent(new MouseEvent('dblclick'));`);
+      assert.equal(await js(`document.querySelector('#sidebar-resize').getAttribute('aria-valuenow')`), '260');
+      await resize(1100);
+      await until(() => js(`document.querySelector('#sidebar-resize').getAttribute('aria-valuenow')==='240'`), 'sidebar reports responsive default width');
+    }
+    if (!baseline && process.env.ASHUB_CHROME_ONLY === '1') {
+      await checkSettingsDrawers();
+      await checkHeaderActions();
+      console.log('PASS settings docking, focus, responsive sidebar width, reconnect and update actions');
+      return;
     }
     async function checkToolbar() {
       await resize(1440);
@@ -513,9 +598,17 @@ app.whenReady().then(async () => {
           },true);
         }`);
       for (const move of [true, false]) {
-        // sendInputEvent requires the owning BrowserWindow to be focused.
-        win.focus(); win.webContents.focus();
-        await until(() => win.isFocused() && js('document.hasFocus()'), 'native input focus');
+        // On macOS, focusing a window need not activate a background app.
+        // Acquire OS window focus before directing native input to the renderer.
+        if (process.platform === 'darwin' && !win.isFocused()) app.focus({ steal: true });
+        win.focus();
+        try {
+          await until(() => win.isFocused(), 'native input window focus');
+          win.webContents.focus();
+          await until(() => win.isFocused() && js('document.hasFocus()'), 'native input renderer focus');
+        } catch (error) {
+          throw Error(`${error.message} (window=${win.isFocused()}, renderer=${win.webContents.isFocused()}, guest=${view()?.isFocused()}, element=${await js('document.activeElement?.className')})`);
+        }
         const rect = await js("document.querySelector('.browser-divider').getBoundingClientRect().toJSON()");
         const right = await js("document.querySelector('.browser-pane').getBoundingClientRect().right");
         const x = Math.round(rect.x + 2), y = Math.round(rect.y + 40);
@@ -551,6 +644,7 @@ app.whenReady().then(async () => {
         assert(Math.abs(savedWidth - expected) <= 1, 'release persists the final width');
         await until(() => view() === guest, 'browser restored after drag');
       }
+      console.log('PASS native browser divider drag: move-and-release, release-only, persisted width and guest restoration');
     }
     for (const width of [1100, 1200, 1440]) {
       await resize(width);
@@ -925,7 +1019,33 @@ app.whenReady().then(async () => {
       );
     }
     await assertRetiredEntryAbsent();
-    if (!baseline) await checkToolbar();
+    async function checkHeaderActions() {
+      // Force a real reconnect only after the other workspaces have finished;
+      // its asynchronous replay must not perturb unrelated focus checks.
+      await resize(390);
+      await js(`document.querySelector('.app').classList.add('sidebar-collapsed');import('/js/session-manager.js').then(m=>{m.globalConnState.value='failed'})`);
+      win.webContents.send('update-available', '9.9.9');
+      await until(() => js(`!document.querySelector('#version-update').hidden && !document.querySelector('#connection-retry').hidden`), 'independent chrome actions visible');
+      assert(await js(`['#connection-retry','#version-update'].every(sel=>{const r=document.querySelector(sel).getBoundingClientRect();return r.width>0 && r.left>=0 && r.right<=innerWidth;})`), 'title actions fit at 390px');
+      await capture('header-actions-390-dark');
+      const titleRoom = await js(`(()=>{const strip=document.querySelector('#session-tabs');const title=strip.querySelector('.session-tab.active .session-tab-label');const s=strip.getBoundingClientRect(),r=title?.getBoundingClientRect();return {s:s.toJSON(),r:r?.toJSON(),scroll:strip.scrollLeft,text:title?.textContent,visible:r?Math.min(s.right,r.right)-Math.max(s.left,r.left):0};})()`);
+      assert(titleRoom.visible >= 24, 'recovery actions leave space for the active title: ' + JSON.stringify(titleRoom));
+      await js(`document.querySelector('#version-update').focus()`);
+      keyboard('Space');
+      await until(() => updateChecks === 1, 'update action sent once');
+      assert(await js(`!document.querySelector('#connection-retry').hidden`), 'update must not reconnect');
+      await js(`document.querySelector('#conn').click()`);
+      assert(await js(`!document.querySelector('#connection-retry').hidden`), 'passive status must not reconnect');
+      await js(`document.querySelector('#connection-retry').focus()`);
+      keyboard('Enter');
+      await until(() => js(`document.querySelector('#connection-retry').hidden && document.activeElement.id==='sidebar-toggle'`), 'retry reconnects and leaves focus on a visible control');
+      assert.equal(updateChecks, 1, 'retry must not check for updates');
+    }
+    if (!baseline) {
+      await checkToolbar();
+      await checkSettingsDrawers();
+      await checkHeaderActions();
+    }
     console.log(
       'PASS workspace reading layout, native browser, permissions, toolbar placement and window restoration',
     );

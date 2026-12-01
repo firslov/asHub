@@ -12,9 +12,9 @@ const outputText = (lo, lines = lo.lines) => {
     : text;
 };
 
-const flushLiveOutput = (session) => {
-  const lo = session?.liveOutput.output;
-  if (!lo) return;
+export const createLiveOutputState = () => ({ rows: new Map(), buffers: new Map() });
+
+const flushLiveOutput = (session, lo) => {
   lo.rafPending = false;
   const el = lo.blockEl;
   el.textContent = outputText(lo);
@@ -22,43 +22,49 @@ const flushLiveOutput = (session) => {
   maybeScroll(session);
 };
 
-const scheduleLiveOutput = (session) => {
-  const lo = session?.liveOutput.output;
-  if (!lo || lo.rafPending) return;
+const scheduleLiveOutput = (session, state, key, lo) => {
+  if (lo.rafPending) return;
   lo.rafPending = true;
-  requestAnimationFrame(() => flushLiveOutput(session));
+  requestAnimationFrame(() => {
+    if (session.liveOutput === state && state.buffers.get(key) === lo) flushLiveOutput(session, lo);
+  });
 };
 
-export const finalizeLiveOutput = (session) => {
-  const lo = session?.liveOutput.output;
-  if (!lo) return;
-  if (lo.rafPending) flushLiveOutput(session);
-  lo.blockEl.classList.add("final");
-  session.liveOutput.output = null;
+const preserveChild = (key, row) => !!key && !!row.closest(".subagent-block");
+
+export const finalizeLiveOutput = (session, preserveChildren = true) => {
+  const state = session?.liveOutput;
+  if (!state) return;
+  for (const [key, row] of state.rows) {
+    // Background child calls may outlive their parent’s reply.
+    if (preserveChildren && preserveChild(key, row)) continue;
+    const lo = state.buffers.get(key);
+    if (lo) {
+      if (lo.rafPending) flushLiveOutput(session, lo);
+      lo.blockEl.classList.add("final");
+      state.buffers.delete(key);
+    }
+    state.rows.delete(key);
+  }
 };
 
-export const resetCompletedTools = (session) => {
-  session?.liveOutput.completed.clear();
-};
+export const appendLiveOutputChunk = (session, chunk, callId) => {
+  const state = session?.liveOutput;
+  if (!chunk || !state) return;
+  // Old producers can omit the ID. Only a single active row makes that
+  // attribution unambiguous; a supplied ID must never fall back to another row.
+  const key = typeof callId === "string" && callId ? callId
+    : state.rows.size === 1 ? state.rows.keys().next().value : undefined;
+  const row = key === undefined ? null : state.rows.get(key);
+  if (!row?.parentNode) return;
 
-// Output-chunk events have no toolCallId; attach to the latest tool-row.
-export const appendLiveOutputChunk = (session, chunk) => {
-  if (!chunk || !session) return;
-  const row = session.liveOutput.lastRow;
-  const callId = row?.dataset.callId ?? "";
-
-  if (callId && session.liveOutput.completed.has(callId)) return;
-
-  let lo = session.liveOutput.output;
-  if (!lo || lo.callId !== callId) {
+  let lo = state.buffers.get(key);
+  if (!lo) {
     const block = document.createElement("pre");
     block.className = "tool-body tool-body-live";
-    lo = { callId, lines: [], blockEl: block, rafPending: false };
-    session.liveOutput.output = lo;
-    const parent = row ? row.parentNode : null;
-    if (parent && row) {
-      parent.insertBefore(block, row.nextSibling);
-    }
+    lo = { lines: [], blockEl: block, rafPending: false, truncated: false };
+    state.buffers.set(key, lo);
+    row.parentNode.insertBefore(block, row.nextSibling);
   }
 
   const parts = chunk.split("\n");
@@ -75,15 +81,18 @@ export const appendLiveOutputChunk = (session, chunk) => {
     lo.truncated = true;
     lo.lines = lo.lines.slice(-LIVE_OUTPUT_MAX_LINES);
   }
-  scheduleLiveOutput(session);
+  scheduleLiveOutput(session, state, key, lo);
 };
 
 export const absorbAsToolBody = (session, callId) => {
-  if (!session) return false;
-  if (callId) session.liveOutput.completed.add(callId);
-  const lo = session.liveOutput.output;
-  if (!lo || lo.callId !== callId) return false;
-  if (lo.rafPending) flushLiveOutput(session);
+  const state = session?.liveOutput;
+  if (!state) return false;
+  const key = callId || "";
+  state.rows.delete(key);
+  const lo = state.buffers.get(key);
+  if (!lo) return false;
+  state.buffers.delete(key);
+  if (lo.rafPending) flushLiveOutput(session, lo);
   const blockEl = lo.blockEl;
   blockEl.classList.add("final");
   const lines = lo.lines;
@@ -134,14 +143,14 @@ export const absorbAsToolBody = (session, callId) => {
   actions.appendChild(copyBtn);
 
   blockEl.appendChild(actions);
-  session.liveOutput.output = null;
   return true;
 };
 
-/**
- * Called by sse.js when agent:tool-started fires so appendLiveOutputChunk
- * can use a cached reference instead of scanning the entire stream DOM.
- */
 export const trackToolRow = (session, row) => {
-  if (session && row) session.liveOutput.lastRow = row;
+  const state = session?.liveOutput;
+  if (!state || !row) return;
+  const key = row.dataset.callId || "";
+  const old = state.rows.get(key);
+  if (old && old !== row) absorbAsToolBody(session, key);
+  state.rows.set(key, row);
 };

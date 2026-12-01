@@ -2,7 +2,7 @@
 
 
 .app:has(#skills-overlay:not([hidden])) .live-wrap .terminal {
-  margin-right: calc(var(--space-3) + var(--drawer-w));
+  margin-right: calc(var(--drawer-gutter) + var(--drawer-reserve));
 }
 .os-win32 #skills-overlay { top: calc(var(--ui-chrome-height) + 10px); }
 

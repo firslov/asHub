@@ -103,7 +103,7 @@ test('bundled plugin files are selected only on their supported platforms', () =
   }
 });
 
-macTest('the builder compiles the desktop capture helper once for both macOS architectures', async t => {
+macTest('only macOS packaging builds the desktop control plugin and native helper, once for both architectures', async t => {
   const f = fixture(t);
   f.install('arm64');
   f.install('x64');
@@ -118,12 +118,18 @@ macTest('the builder compiles the desktop capture helper once for both macOS arc
     }
   }
   const plugin = path.join(f.root, 'examples/extensions/desktop-control');
-  fs.mkdirSync(path.join(plugin, 'scripts'), { recursive: true });
-  fs.writeFileSync(path.join(plugin, 'scripts/build-capture.mjs'), "import { appendFileSync } from 'node:fs'; appendFileSync('builds', 'x');");
   const build = require('../scripts/before-pack.cjs');
   const packager = { projectDir: f.root, info: { appDir: f.root } };
+  // These targets must not need any desktop-control source directory.
   for (const electronPlatformName of ['win32', 'linux']) await build({ electronPlatformName, packager });
-  assert(!fs.existsSync(path.join(plugin, 'builds')));
+  assert(!fs.existsSync(plugin));
+  fs.mkdirSync(path.join(plugin, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(plugin, 'tsconfig.json'), JSON.stringify({ compilerOptions: { types: [], outDir: 'dist' }, files: ['index.ts'] }));
+  fs.writeFileSync(path.join(plugin, 'index.ts'), 'export const fixture: string = "compiled";');
+  fs.writeFileSync(path.join(plugin, 'scripts/build-capture.mjs'), `import { appendFileSync, statSync } from 'node:fs';
+    statSync('dist/index.js'); appendFileSync('builds', 'x');`);
+  fs.symlinkSync(path.dirname(require.resolve('typescript/package.json')), path.join(f.root, 'node_modules/typescript'), 'junction');
   await Promise.all([1, 3].map(arch => build({ electronPlatformName: 'darwin', arch, packager })));
+  assert.match(fs.readFileSync(path.join(plugin, 'dist/index.js'), 'utf8'), /compiled/);
   assert.equal(fs.readFileSync(path.join(plugin, 'builds'), 'utf8'), 'x');
 });

@@ -219,6 +219,10 @@ async function initializeSession(
   }
 
   checkInitialization();
+  const commitRestore = existing && opts.beforeRestorePublication;
+  // Once the archive index commits, restore is settled; a simultaneous
+  // shutdown must not turn a committed operation into a reported failure.
+  if (commitRestore) await commitRestore();
   sessions.set(id, session);
 
   // If the session was restored from disk and the replay ends with a
@@ -242,11 +246,11 @@ async function initializeSession(
 
   if (!existing) {
     await saveSessionMeta(session);
-  } else if (!existing.title) {
+  } else if (!existing.title && !opts.beforeRestorePublication) {
     // Legacy session without a title field — persist the default (id).
     await saveSessionMeta(session);
   }
-  checkInitialization();
+  if (!commitRestore) checkInitialization();
   // Push initial title into replay so reconnecting SSE clients see it.
   pushFrame(session, "session:title", sseFrame(
     { source: id, ts: Date.now(), id: `hub:${id}:title`, name: "session:title" },

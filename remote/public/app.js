@@ -30,7 +30,7 @@ function renderConnectionStatus() {
   else if (streamReady) title = '已同步 · 在电脑上执行';
   else if (limited) { title = '打开的远控对话过多'; hint = '请关闭一个不用的远控对话窗口，然后重新同步。草稿与发送回执已保留。'; }
   else if (syncPhase === 'reconnecting') { title = '连接中断，正在自动重连…'; hint = overdue ? '仍未完成同步。可检查手机网络，或重新同步此对话；不会重发消息。' : '请检查手机网络，连接恢复后会自动同步。草稿已保留。'; }
-  else { title = '正在同步对话…'; hint = overdue ? '同步用时较长，可重新同步此对话；草稿和待确认的发送状态会保留。' : '电脑在线，正在读取当前对话，请稍候。'; }
+  else { title = '正在同步对话…'; if (overdue) hint = '同步用时较长，可重新同步此对话；草稿和待确认的发送状态会保留。'; }
   if ($('connection').textContent !== title) $('connection').textContent = title;
   $('connection').dataset.state = !d ? 'unbound' : !d.online ? 'offline' : !session ? 'idle' : viewHidden() || syncPhase === 'paused' ? 'paused' : streamReady ? 'ready' : syncPhase;
   if ($('sync-help') && $('sync-help').textContent !== hint) $('sync-help').textContent = hint;
@@ -40,7 +40,7 @@ function renderConnectionStatus() {
 function beginSync(phase, preserve = false) {
   const previous = preserve && ownsSyncWait(syncWait) ? syncWait : null;
   clearTimeout(syncTimer); syncTimer = null;
-  streamReady = false; syncPhase = phase;
+  streamReady = false; syncPhase = phase; replayRequestPhase = null;
   // A fresh object also invalidates callbacks already queued by a cleared timer.
   syncWait = session && onlineDevice() && !viewHidden() ? {
     generation, device, session, started: previous?.started ?? Date.now(),
@@ -75,7 +75,7 @@ const phases = new Set(), toolSteps = new Map();
 const diagnosticOwners = new Map();
 const subagentLaunchOwners = new Map();
 const agentSteps = new Map(), activityNode = $('activity'), activityText = $('activity-text');
-let requestPhase = '', responseStreaming = false, streamPaused = false, recordsDirty = false;
+let requestPhase = '', replayRequestPhase = null, responseStreaming = false, streamPaused = false, recordsDirty = false;
 const requestLabels = { sending: '正在发送上下文并等待响应', waiting: '已连接，正在等待回复', retrying: '正在重试连接' };
 // Writes and removals remain authoritative for this page even if persistence fails.
 const memoryStorage = new Map(), inFlightSends = new Map(), pendingChecks = new Map();
@@ -143,7 +143,11 @@ function setTheme() {
 function toggleTheme() { storage.set('ashub-mobile-theme', document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); setTheme(); }
 setTheme(); $('theme').onclick = $('auth-theme').onclick = toggleTheme;
 if ($('selection-theme')) $('selection-theme').onclick = toggleTheme;
-let noticeSource;
+let noticeSource, stopAttempt;
+function settleStop() {
+  stopAttempt = undefined;
+  if (noticeSource === 'stop') notice();
+}
 function notice(message = '', source) {
   noticeSource = message ? source : undefined;
   $('notice').textContent = message; $('notice').hidden = !message;
@@ -196,7 +200,7 @@ $('login-form').onsubmit = async e => {
 function closeSource({retainWait = false} = {}) {
   clearInterval(streamRenewal); streamRenewal = null;
   clearSyncTimers(); if (!retainWait) { syncWait = null; reconnectAttempt = 0; }
-  syncPhase = 'paused';
+  syncPhase = 'paused'; requestPhase = ''; replayRequestPhase = null;
   clearFrameQueue(); source?.close(); source = null; streamReady = false; streamPaused = true;
   refreshProgress(true); controls();
   // Visibility changes also close the stream. Do not leave an apparently
@@ -229,11 +233,21 @@ async function start(name) {
 function syncWorkspaceView() {
   const choosing = !session;
   $('workspace').classList.toggle('choosing-session', choosing);
-  if (choosing) document.body.classList.toggle('menu-open', false);
-  const open = document.body.classList.contains('menu-open');
+  const mobile = mobileLayout.matches;
+  const open = mobile && !choosing && document.body.classList.contains('menu-open');
+  document.body.classList.toggle('menu-open', open);
   $('shade').hidden = !open;
   $('menu').setAttribute('aria-expanded', String(open));
-  $('sidebar').inert = matchMedia('(max-width:760px)').matches && !choosing && !open;
+  const sidebar = $('sidebar'), main = $('workspace').querySelector('main');
+  sidebar.inert = mobile && !choosing && !open;
+  if (main) main.inert = open;
+  if (open) {
+    sidebar.setAttribute('role', 'dialog');
+    sidebar.setAttribute('aria-modal', 'true');
+  } else {
+    sidebar.removeAttribute?.('role');
+    sidebar.removeAttribute?.('aria-modal');
+  }
   const d = devices.find(d => d.id === device);
   archiveHistory?.sync();
   $('devices').disabled = devices.length <= 1;
@@ -257,10 +271,38 @@ function menu(open) {
   document.body.classList.toggle('menu-open', open);
   syncWorkspaceView();
 }
+function dismissMenu() {
+  menu(false);
+  $('menu').focus({preventScroll:true});
+}
 const mobileLayout = matchMedia('(max-width:760px)');
-mobileLayout.addEventListener?.('change', () => menu(false));
+mobileLayout.addEventListener?.('change', () => {
+  const focused = document.activeElement;
+  const inSidebar = $('sidebar').contains(focused);
+  menu(false);
+  if (mobileLayout.matches && session && inSidebar) $('menu').focus({preventScroll:true});
+  else if (!mobileLayout.matches && (focused === $('close-sidebar') || focused === $('menu'))) $('view-filter').focus({preventScroll:true});
+});
+$('menu').setAttribute('aria-controls', 'sidebar');
+$('sidebar').setAttribute('aria-label', '会话导航');
+$('shade').tabIndex = -1;
+$('modal').setAttribute('aria-labelledby', 'modal-title');
 menu(false);
-document.addEventListener('keydown', event => { readingKey(event); if (event.key === 'Escape' && document.body.classList.contains('menu-open')) { menu(false); $('menu').focus(); } });
+document.addEventListener('keydown', event => {
+  readingKey(event);
+  // A native dialog opened from the drawer owns its own Escape and Tab keys.
+  if (event.defaultPrevented || event.isComposing || !document.body.classList.contains('menu-open') || document.querySelector('dialog[open]')) return;
+  if (event.key === 'Escape') {
+    event.preventDefault(); dismissMenu();
+  } else if (event.key === 'Tab') {
+    const stops = [...$('sidebar').querySelectorAll('button, select, input')].filter(node => !node.disabled && node.tabIndex >= 0 && node.getClientRects().length);
+    const focused = document.activeElement;
+    if (!stops.includes(focused) || focused === (event.shiftKey ? stops[0] : stops.at(-1))) {
+      event.preventDefault();
+      (event.shiftKey ? stops.at(-1) : stops[0])?.focus();
+    }
+  }
+});
 const appDisplay = matchMedia('(display-mode: standalone)');
 const inPwa = () => appDisplay.matches || navigator.standalone === true;
 function updateAppGestures() {
@@ -287,7 +329,11 @@ window.visualViewport?.addEventListener('scroll', viewportSize);
 window.addEventListener('pageshow', viewportSize);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) viewportSize(); });
 viewportSize();
-$('menu').onclick = () => menu(true); $('shade').onclick = $('close-sidebar').onclick = () => menu(false);
+$('menu').onclick = () => {
+  menu(true);
+  if (document.body.classList.contains('menu-open')) $('close-sidebar').focus();
+};
+$('shade').onclick = $('close-sidebar').onclick = dismissMenu;
 async function refreshDevices() {
   const epoch = authGeneration, request = ++deviceRequest; let g = generation;
   // Polling, manual refresh and foreground recovery can overlap. Only the
@@ -327,10 +373,11 @@ function sessionStatus(s) {
   if (s.queuedCount > 0) return ['queued', `${s.queuedCount} 条排队中`];
   return ['idle', ''];
 }
-function sessionRow(s, project, context = false) {
+function sessionRow(s, project, context = false, recent = false) {
   const did = device;
-  const b = button('', () => { if (did === device) return openSession(s.instanceId); }, 'session-button' + (s.instanceId === session ? ' active' : ''));
-  b.dataset.sessionId = s.instanceId; b.dataset.navKey = 'session:' + (project?.id || '') + ':' + s.instanceId;
+  const b = button('', () => { if (did === device) return openSession(s.instanceId, true); }, 'session-button' + (s.instanceId === session ? ' active' : ''));
+  b.dataset.sessionId = s.instanceId;
+  b.dataset.navKey = recent ? 'recent:' + s.instanceId : 'session:' + (project?.id || '') + ':' + s.instanceId;
   b.setAttribute('aria-current', s.instanceId === session ? 'page' : 'false');
   const [status, label] = sessionStatus(s); b.dataset.status = status;
   const title = el('span', s.title || '新对话', 'session-name');
@@ -341,9 +388,10 @@ function sessionRow(s, project, context = false) {
   const caption = [context ? (pluginEntryFor(s.instanceId)?.label || project?.name || (s.projectId ? '项目对话' : '独立对话')) : '', label].filter(Boolean).join(' · ');
   if (caption) b.append(el('small', caption));
   if (project && s.cwd && (s.projectExternal ?? (project.sessionIds.map(id => sessions.find(s => s.instanceId === id)).find(s => s?.cwd)?.cwd !== s.cwd))) {
-    const row = el('div', undefined, 'session-entry'); row.dataset.sessionId = s.instanceId; row._sessionButton = b;
+    const row = el('div', undefined, 'session-entry'); row.dataset.sessionId = s.instanceId;
     const folder = s.cwd.replace(/\\/g, '/').split('/').filter(Boolean).at(-1) || s.cwd;
     const directory = button('其他目录 · ' + folder, () => { if (did === device) modal('工作目录', [el('p', s.cwd, 'directory-detail')]); }, 'session-directory');
+    directory.dataset.navKey = 'directory:' + b.dataset.navKey;
     directory.title = s.cwd; directory.setAttribute('aria-label', '查看工作目录：' + s.cwd);
     row.append(b, directory); return row;
   }
@@ -353,7 +401,7 @@ function renderNavigation() {
   const nodes = [], recent = navigation.recent.map(id => sessions.find(s => s.instanceId === id)).filter(s => s && !pluginEntryFor(s.instanceId)).slice(0, 3);
   if (recent.length) {
     nodes.push(el('p', '最近使用', 'nav-section-label'));
-    nodes.push(...recent.map(s => { const row = sessionRow(s, projectFor(s), true); const b = row._sessionButton || row; b.dataset.navKey = 'recent:' + s.instanceId; return row; }));
+    nodes.push(...recent.map(s => sessionRow(s, projectFor(s), true, true)));
   }
   const section = (id, title, members, project) => {
     const group = el('section', undefined, 'nav-group'); group.dataset.groupId = id;
@@ -370,7 +418,8 @@ function renderNavigation() {
       saveNavigation(); renderSessions();
     };
     toggle.dataset.navKey = 'group:' + id; toggle.setAttribute('aria-expanded', String(opened));
-    toggle.append(el('span', '›', 'nav-chevron'), el('span', title, 'nav-group-name'), el('small', String(members.length), 'nav-count'));
+    const chevron = el('span', '›', 'nav-chevron'); chevron.setAttribute('aria-hidden', 'true');
+    toggle.append(chevron, el('span', title, 'nav-group-name'), el('small', String(members.length), 'nav-count'));
     group.append(toggle);
     if (Array.isArray(project?.activities)) for (const a of project.activities) group.append(el('small', a.label, 'nav-work-status'));
     if (opened) {
@@ -496,7 +545,7 @@ function renderPluginEntries() {
     const row=el('div','','plugin-entry');row.dataset.active=String(e.sessionId===session);row.dataset.sessionId=e.sessionId;
     const did=device,g=generation;
     const valid=()=>device===did&&generation===g&&pluginEntryIsShared(e);
-    const open=button(e.label,()=>{if(valid())return openSession(e.sessionId);},'plugin-entry-open');if(e.sessionId===session)open.setAttribute('aria-current','page');
+    const open=button(e.label,()=>{if(valid())return openSession(e.sessionId,true);},'plugin-entry-open');if(e.sessionId===session)open.setAttribute('aria-current','page');
     const control=el('div','','plugin-entry-control');
     row.append(open,control);
     void import('./plugin-resource-view.js').then(({mountResource})=>{if(!valid()||!control.isConnected)return;pluginEntryControls.push(mountResource(control,{pluginId:e.pluginId},e.resource,{inlineToggle:true,onManage:()=>{if(valid())void openPluginResource(e);},
@@ -557,8 +606,10 @@ function renderSessions() {
   }
   list.replaceChildren(...nodes);
   list._navigationSignature = signature;
-  if (focused) [...list.querySelectorAll('[data-nav-key]')].find(e => e.dataset.navKey === focused)?.focus({preventScroll:true});
+  const replacement = focused ? [...list.querySelectorAll('[data-nav-key]')].find(e => e.dataset.navKey === focused) : null;
+  replacement?.focus({preventScroll:true});
   sidebar.scrollTop = top; list.scrollTop = listTop;
+  if (focused && !replacement) ($('session-search-panel')?.hidden === false ? $('session-search-toggle') : $('view-filter')).focus();
 }
 async function refreshSessions() {
   const d = device, request = ++catalogRequest; let g = generation;
@@ -1021,11 +1072,13 @@ function phaseLabel(phase) {
   renderActivityTime(phase.timeNode, phase.settledAt);
   if (phase.settledAt) phase.summary.append(phase.timeNode);
   else phase.timeNode.remove();
-  if (phase.box.dataset.state !== state || phase.box.dataset.outcome !== (phase.outcome || '') || phase.box._recordDone !== phase.done) recordsDirty = true;
+  const stateChanged = phase.box.dataset.state !== state;
+  if (stateChanged || phase.box.dataset.outcome !== (phase.outcome || '') || phase.box._recordDone !== phase.done) recordsDirty = true;
   phase.box._recordDone = phase.done;
   phase.box.dataset.state = state;
   phase.box.dataset.paused = String(streamPaused);
   phase.box.dataset.outcome = phase.outcome || '';
+  if (stateChanged && phase.callRows?.size) refreshDiagnosticDigest(phase);
 }
 // Group only adjacent, successfully finished records. Keep the underlying
 // phase objects and their event routing intact, including late collaborator events.
@@ -1037,7 +1090,10 @@ function compactCompletedRecords() {
     && phase.box.dataset.state === 'settled';
   for (const node of [...messages.children]) {
     if (!node._recordPhases || node._recordPhases.every(quiet)) continue;
-    for (const phase of node._recordPhases) messages.insertBefore(phase.box, node);
+    for (const phase of node._recordPhases) {
+      messages.insertBefore(phase.box, node);
+      refreshDiagnosticDigest(phase);
+    }
     node.remove();
   }
   let previous = null;
@@ -1057,7 +1113,8 @@ function compactCompletedRecords() {
       group.ontoggle = () => {
         recordsDirty = true;
         if (!group.open) return;
-        for (const phase of group._recordPhases) { phase.box.open = true; flushDiagnostics(phase); }
+        for (const phase of group._recordPhases) { phase.box.open = true; flushDiagnostics(phase, false); }
+        refreshDiagnosticDigest(group._recordPhases[0]);
       };
     }
     group._recordPhases.push(...members);
@@ -1105,7 +1162,7 @@ function settlePhases(outcome = '') {
   details = null;
 }
 function setActivity(value) {
-  activity = value; requestPhase = ''; responseStreaming = false;
+  activity = value; requestPhase = ''; replayRequestPhase = null; responseStreaming = false;
   if (value) streamPaused = false;
   if (!value) settlePhases(turnOutcome);
   refreshProgress(); controls();
@@ -1309,9 +1366,62 @@ function renderMarkdown(target, text, owner = session, did = device) {
   else markdownTableState.delete(target);
 }
 function renderReply() { if (!reply) return; const near = nearBottom(); renderMarkdown(reply.el, reply.text); scroll(near); }
-function chunk(text) { if (!text) return; requestPhase = ''; responseStreaming = true; if (!details?.replyAnchor || details.replyAnchor !== reply?.el) sealDetails(); refreshProgress(); if (!reply) { reply = { el: el('article', undefined, 'message reply'), text: '' }; $('messages').append(reply.el); } reply.text += text; if (!renderTimer) renderTimer = setTimeout(() => { renderTimer = null; renderReply(); }, 100); }
+function chunk(text) { if (!text) return; requestPhase = ''; replayRequestPhase = null; responseStreaming = true; if (!details?.replyAnchor || details.replyAnchor !== reply?.el) sealDetails(); refreshProgress(); if (!reply) { reply = { el: el('article', undefined, 'message reply'), text: '' }; $('messages').append(reply.el); } reply.text += text; if (!renderTimer) renderTimer = setTimeout(() => { renderTimer = null; renderReply(); }, 100); }
 function finishReply() { clearTimeout(renderTimer); renderTimer = null; renderReply(); reply = null; }
 // Presentation only: lifecycle and late-event ownership remain in diagnostic().
+const diagnosticPreviewLimit = 4;
+function refreshDiagnosticDigest(phase, collapsedByUser = false) {
+  const parent = phase.box.parentElement;
+  const group = parent?._recordPhases ? parent : null;
+  const owner = group || phase.box;
+  if (!owner.open) return;
+  const calls = [], attention = [], running = [], ordinary = [];
+  for (const member of group?._recordPhases || [phase]) {
+    if (group && member.box._diagnosticDigest) member.box._diagnosticDigest.header.hidden = true;
+    for (const call of member.callRows?.values() || []) {
+      calls.push(call);
+      if (call.outcome === 'failed' || call.outcome === 'partial' || call.outcome === 'cancelled') attention.push(call);
+      else if (call.outcome === 'pending' && call.start && member.box.dataset.state !== 'settled') running.push(call);
+      else ordinary.push(call);
+    }
+  }
+  const compact = calls.length > diagnosticPreviewLimit;
+  let digest = owner._diagnosticDigest;
+  if (compact && !digest) {
+    const header = el('div', undefined, 'diagnostic-digest'), label = el('span');
+    const toggle = el('button'); toggle.type = 'button';
+    header.append(label, toggle);
+    if (group) group.children[0].after(header); else phase.body.prepend(header);
+    digest = owner._diagnosticDigest = { header, label, toggle, showAll: false };
+    toggle.onclick = () => {
+      digest.showAll = !digest.showAll;
+      refreshDiagnosticDigest(phase, !digest.showAll);
+    };
+  }
+  if (digest) {
+    digest.header.hidden = !compact;
+    if (compact) {
+      const count = [`${calls.length} 条工具调用`];
+      if (attention.length) count.push(`${attention.length} 条需留意`);
+      if (running.length) count.push(`${running.length} 条进行中`);
+      if (digest.label.textContent !== count.join(' · ')) {
+        digest.label.replaceChildren(...count.flatMap((text, i) => i ? [' · ', el('span', text)] : [el('span', text)]));
+      }
+      setDiagnosticText(digest.toggle, digest.showAll ? '仅看摘要' : '查看全部');
+      digest.toggle.setAttribute('aria-label', digest.showAll ? '仅看摘要：工具调用' : `查看全部 ${calls.length} 条工具调用`);
+      digest.toggle.setAttribute('aria-expanded', String(digest.showAll));
+    }
+  }
+  // Select notable calls first, but render them in the original timeline order.
+  // Live updates do not hide a row that is open or has keyboard focus.
+  const preview = compact && !digest.showAll ? new Set([...attention, ...running, ...ordinary].slice(0, diagnosticPreviewLimit)) : null;
+  for (const call of calls) {
+    const outsidePreview = preview && !preview.has(call);
+    if (outsidePreview && collapsedByUser) call.row.open = false;
+    const hidden = !!outsidePreview && !call.row.open && !call.row.contains(document.activeElement);
+    if (call.row.hidden !== hidden) call.row.hidden = hidden;
+  }
+}
 function appendDiagnosticRow(phase, row) {
   if (phase.traceRow) phase.body.insertBefore(row, phase.traceRow);
   else phase.body.append(row);
@@ -1331,7 +1441,7 @@ function diagnosticTrace(phase, name, payload) {
   if (phase.traceRow.open) phase.traceRow.ontoggle();
 }
 const diagnosticStatus = { failed: '未完成', partial: '部分完成', cancelled: '已取消', ended: '已结束' };
-function diagnosticCall(phase, name, payload, forLaunch) {
+function diagnosticCall(phase, name, payload, forLaunch, materializing) {
   const child = !forLaunch && name.startsWith('subagent:');
   const started = name === 'agent:tool-started' || name === 'subagent:started';
   const completed = name === 'agent:tool-completed' || name === 'subagent:done';
@@ -1352,6 +1462,7 @@ function diagnosticCall(phase, name, payload, forLaunch) {
     call = { row, title, hint, status, body, events: [] }; phase.callRows.set(key, call);
     row.ontoggle = () => { if (row.open) renderDiagnosticCall(call); };
   }
+  const firstStart = started && !call.start;
   if (started) call.start = payload;
   if (completed && (payload.cancelled === true || call.result?.cancelled !== true)) call.result = payload;
   if (output) {
@@ -1364,14 +1475,23 @@ function diagnosticCall(phase, name, payload, forLaunch) {
   const info = call.start || call.result || payload;
   call.title.textContent = child ? String(info.task || info.title || '协作任务')
     : toolDisplayName(info, 'zh');
-  const context = info.displayDetail || info.locations?.[0]?.path || info.rawInput?.path || info.rawInput?.command || '';
-  call.hint.textContent = typeof context === 'string' ? context.replace(/\s+/g, ' ').trim() : '';
-  call.hint.title = call.hint.textContent;
+  const commandDescription = (info.name || info.toolName) === 'bash' && typeof info.rawInput?.description === 'string'
+    ? info.rawInput.description.trim() : '';
+  const context = commandDescription || info.displayDetail || info.locations?.[0]?.path || info.rawInput?.path || info.rawInput?.command || '';
+  const usage = child ? call.result?.usage : undefined;
+  const hasUsage = usage && Number.isFinite(usage.requests) && usage.requests > 0;
+  const estimate = usage?.estimatedRequests > 0 ? '≈' : '';
+  call.hint.textContent = hasUsage ? `${usage.requests} 次 · ↑${estimate}${usage.input} ↓${usage.output} · ${(usage.elapsedMs / 1000).toFixed(1)} s`
+    : typeof context === 'string' ? context.replace(/\s+/g, ' ').trim() : '';
+  call.hint.title = hasUsage ? `模型请求 · 输入／输出 token · 耗时；提供商报告的缓存输入：${usage.cached}${estimate ? '（输入含估算）' : ''}` : call.hint.textContent;
   const result = call.result;
   const outcome = diagnosticState(result);
+  const digestChanged = call.outcome !== outcome || firstStart;
+  call.outcome = outcome;
   call.row.dataset.state = outcome === 'pending' || outcome === 'cancelled' ? outcome : outcome === 'ended' ? 'done' : 'incomplete';
   call.status.textContent = diagnosticStatus[outcome] || '';
   if (call.row.open) renderDiagnosticCall(call);
+  if (!materializing && digestChanged) refreshDiagnosticDigest(phase);
 }
 function setDiagnosticText(node, value) {
   if (node.textContent !== value) node.textContent = value;
@@ -1411,8 +1531,10 @@ function renderDiagnosticCall(call) {
   if (call.source.open) call.source.ontoggle();
 }
 
-function flushDiagnostics(phase) {
+function flushDiagnostics(phase, refresh = true) {
+  if (!phase.pending.length) return;
   for (const item of phase.pending.splice(0)) diagnostic(item.name, item.payload, phase, item.forLaunch);
+  if (refresh) refreshDiagnosticDigest(phase);
 }
 function diagnostic(name, payload, targetPhase = null, forLaunch = null) {
   const materializing = !!targetPhase;
@@ -1450,7 +1572,8 @@ function diagnostic(name, payload, targetPhase = null, forLaunch = null) {
     box.ontoggle = () => {
       recordsDirty = true;
       if (!box.open) return;
-      flushDiagnostics(created);
+      flushDiagnostics(created, false);
+      refreshDiagnosticDigest(created);
     };
   }
   const phase = linked || details;
@@ -1472,7 +1595,7 @@ function diagnostic(name, payload, targetPhase = null, forLaunch = null) {
     if (childFinished && !forLaunch && payload.subagentId) {
       phase.agents.delete(payload.subagentId); agentSteps.delete(payload.subagentId); subagentLaunchOwners.delete(payload.subagentId);
     }
-    if (phase === details && ['agent:tool-started', 'agent:thinking', 'agent:thinking-chunk', 'subagent:started'].includes(name)) { requestPhase = ''; responseStreaming = false; }
+    if (phase === details && ['agent:tool-started', 'agent:thinking', 'agent:thinking-chunk', 'subagent:started'].includes(name)) { requestPhase = ''; replayRequestPhase = null; responseStreaming = false; }
     phaseLabel(phase); refreshProgress();
   }
   // The native toggle event is asynchronous. Drain earlier chunks before any
@@ -1499,7 +1622,7 @@ function diagnostic(name, payload, targetPhase = null, forLaunch = null) {
   // Late parallel results do not end the model's current thinking segment.
   if (name === 'agent:tool-started' || name === 'subagent:started') phase.thinking = null;
   if (outputEvent || ['agent:tool-started', 'agent:tool-completed', 'subagent:started', 'subagent:done'].includes(name)) {
-    diagnosticCall(phase, name, payload, forLaunch);
+    diagnosticCall(phase, name, payload, forLaunch, materializing);
     return;
   }
   // Batch bookkeeping and unknown extension events remain inspectable without
@@ -1554,10 +1677,16 @@ function renderImage(target, img, g, sid, did) {
     }
   }, 'text-button'); target.append(b);
 }
+function applyRequestPhase(phase) {
+  requestPhase = phase === 'clear' ? '' : phase;
+  if (requestPhase) responseStreaming = false;
+}
 function frame(data) {
   activityEventTime = activityTimestamp(data.meta);
   const name = data.meta?.name, p = data.payload || {}, near = nearBottom();
   const lifecycle = turnLifecycle(name, turnOutcome);
+  // Historical terminals can belong to earlier turns, not the live Stop.
+  if (streamReady && lifecycle && !lifecycle.started) settleStop();
   if (name === 'hub:history-window') {
     const banner = el('div', undefined, 'history-window');
     banner.append(el('span', p.hasEarlier ? '显示最近 12 轮对话' : '处理记录为精简预览'));
@@ -1574,7 +1703,17 @@ function frame(data) {
     if (preview) $('messages').append(preview);
     renderConnectionStatus(); return;
   }
-  if (name === 'hub:replay-done') { finishSync(); scheduleQueue(); refreshProgress(true); controls(); return; }
+  if (name === 'hub:replay-done') {
+    // A compaction rebuild can close the rendered turn while it is still
+    // running. Older servers omit activity; keep the reconstructed state then.
+    const phase = replayRequestPhase;
+    replayRequestPhase = null;
+    if (typeof p.activity === 'boolean' && p.activity !== activity) setActivity(p.activity);
+    if (activity && phase !== null) applyRequestPhase(phase);
+    finishSync();
+    if (!activity) settleStop();
+    scheduleQueue(); refreshProgress(true); controls(); return;
+  }
   if (name === 'agent:query') {
     if (streamReady) scheduleQueue();
     finishReply();
@@ -1592,9 +1731,15 @@ function frame(data) {
   else if (name === 'agent:response-done') renderReply();
   else if (lifecycle?.started) { turnOutcome = lifecycle.outcome; setActivity(true); }
   else if (name === 'agent:request-status') {
-    if (!activity || !['sending', 'waiting', 'retrying', 'clear'].includes(p.phase)) return;
-    requestPhase = p.phase === 'clear' ? '' : p.phase;
-    if (requestPhase) responseStreaming = false;
+    if (!['sending', 'waiting', 'retrying', 'clear'].includes(p.phase)) return;
+    // The reconstructed activity can be idle until replay-done. Hold the
+    // latest status (including clear) without publishing it against history.
+    if (syncPhase === 'syncing' || (syncPhase === 'reconnecting' && source)) {
+      replayRequestPhase = p.phase;
+      return;
+    }
+    if (!activity) return;
+    applyRequestPhase(p.phase);
   }
   else if (name === 'agent:processing-done' || name === 'agent:cancelled') {
     finishReply();
@@ -1728,17 +1873,23 @@ if ($('sync-retry')) $('sync-retry').onclick = () => {
   // Only replace the subscription; the current send receipt keeps its owner.
   saveDraft(); connectStream();
 };
-async function openSession(id) {
+async function openSession(id, fromSidebar = false) {
   archiveHistory?.close();
   cancelSessionRestore();
   composerMedia?.cancel(); fullHistory = false; clearFrameQueue(); saveDraft(); closeSource(); generation++; globalThis.AsHubFilePreview?.close(); taskView++; $('modal').close(); session = id; queuedMessages = []; images = draftImages(); renderAttachments(); sending = false; pendingSend = null;
   $('query').value = storage.get(key('draft')) || ''; rememberSession(id); syncChatTitle(); notice(); menu(false); resetMessages(); connectStream();
+  if (fromSidebar && mobileLayout.matches) $('menu').focus({preventScroll:true});
   renderSessions();
   const pending = storage.get(key('pending')); if (pending) { sending = true; controls(); void checkPending(pending, generation, key('pending')); }
 }
 async function waitRequest(requestId, target = device) {
   for (let n = 0; n < 30; n++) { const r = await rpc('request-status', { requestId }, target); if (r.state === 'done') return r.result; if (r.state === 'unknown') throw Error(r.error || '结果未知，请先在桌面确认'); await new Promise(r => setTimeout(r, 1000)); }
   throw Error('请求尚未完成，请刷新会话列表查看');
+}
+// Unconfirmed send updates must not hide an unresolved Stop error. A
+// terminal receipt still needs to tell the user why the send was not confirmed.
+function sendNotice(message, { terminal = false } = {}) {
+  if (terminal || noticeSource !== 'stop') notice(message, 'send');
 }
 async function checkPending(id, g, pendingKey) {
   const did = device, transfer = inFlightSends.get(pendingKey), check = {};
@@ -1751,10 +1902,10 @@ async function checkPending(id, g, pendingKey) {
     // A missing snapshot taken before submit settles is not a rejection. It may
     // have raced upload/authorization, even if the submit response arrived first.
     if (r.state === 'missing' && (transfer?.id === id || inFlightSends.get(pendingKey)?.id === id)) {
-      notice('正在确认发送，请稍候');
+      sendNotice('正在确认发送，请稍候');
       setTimeout(() => { if (g === generation && storage.get(pendingKey) === id) void checkPending(id, g, pendingKey); }, 2500);
     } else if (r.state === 'missing' || r.state === 'unknown') {
-      notice(r.error || '上次发送结果未确认，请先查看对话，再决定是否重发');
+      sendNotice(r.error || '上次发送结果未确认，请先查看对话，再决定是否重发', {terminal: true});
       if (!$('query').value) $('query').value = storage.get(pendingKey + ':draft') || '';
       saveDraft(); pendingSend = null; storage.remove(pendingKey); storage.remove(pendingKey + ':draft');
     } else if (r.state === 'done') {
@@ -1765,12 +1916,13 @@ async function checkPending(id, g, pendingKey) {
       storage.remove(pendingKey + ':images');
       if (pendingSend?.id === id && pendingSend.key === pendingKey) pendingSend = null;
       if ($('query').value === storage.get(pendingKey + ':draft')) { $('query').value = ''; saveDraft(); }
-      storage.remove(pendingKey); storage.remove(pendingKey + ':draft'); notice();
+      storage.remove(pendingKey); storage.remove(pendingKey + ':draft');
+      if (noticeSource === 'send') notice();
     } else {
-      notice('消息已交给电脑处理');
+      sendNotice('消息已交给电脑处理');
       setTimeout(() => { if (g === generation && storage.get(pendingKey) === id) void checkPending(id, g, pendingKey); }, 2500);
     }
-  } catch (e) { if (g === generation && storage.get(pendingKey) === id && pendingChecks.get(pendingKey) === check) { notice('无法确认发送状态，恢复连接后再检查'); setTimeout(() => { if (g === generation && storage.get(pendingKey) === id) void checkPending(id, g, pendingKey); }, 15000); } }
+  } catch (e) { if (g === generation && storage.get(pendingKey) === id && pendingChecks.get(pendingKey) === check) { sendNotice('无法确认发送状态，恢复连接后再检查'); setTimeout(() => { if (g === generation && storage.get(pendingKey) === id) void checkPending(id, g, pendingKey); }, 15000); } }
   finally { if (pendingChecks.get(pendingKey) === check && !storage.get(pendingKey)) pendingChecks.delete(pendingKey); if (g === generation) { sending = !!storage.get(pendingKey); if (!sending) { pendingImageSends.delete(pendingKey); storage.remove(pendingKey + ':images'); } controls(); } }
 }
 $('composer').onsubmit = async e => {
@@ -1783,10 +1935,20 @@ $('composer').onsubmit = async e => {
   catch (e) { sendError = e; }
   finally { if (inFlightSends.get(k) === transfer) inFlightSends.delete(k); }
   if (g !== generation || storage.get(k) !== requestId) return;
-  if (sendError) notice(sendError.message + '；正在确认发送状态');
+  if (sendError) sendNotice(sendError.message + '；正在确认发送状态');
   await checkPending(requestId, g, k);
 };
-$('stop').onclick = () => rpc('cancel', { session }).catch(e => notice(e.message));
+$('stop').onclick = async () => {
+  const account = user, epoch = authGeneration, did = device, sid = session, g = generation;
+  const attempt = stopAttempt = {};
+  const current = () => stopAttempt === attempt && account === user && epoch === authGeneration && did === device && sid === session && g === generation;
+  try {
+    await rpc('cancel', { session: sid });
+    if (current()) settleStop();
+  } catch (e) {
+    if (current()) notice(e.message, 'stop');
+  }
+};
 function renderAttachments() { $('attachments').replaceChildren(...images.map((img, i) => button((img.name || '图片') + ' ×', () => { images.splice(i, 1); renderAttachments(); saveDraft(); }, 'text-button'))); }
 $('image-input').onchange = async e => {
   const files = [...e.target.files];

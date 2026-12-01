@@ -50,8 +50,30 @@
   background: var(--accent-soft);
   color: var(--accent);
 }
-.browser-pane button:focus-visible {
+.browser-pane button:focus-visible,
+.browser-restore:focus-visible {
   outline: 2px solid var(--accent);
+}
+.browser-keep,
+.browser-restore {
+  flex: none;
+  white-space: nowrap;
+}
+.browser-restore {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+  padding: 4px 9px;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-sm);
+  color: var(--text-mid);
+  background: transparent;
+  font: inherit;
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+.browser-restore:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 .browser-pane .browser-close {
   font-size: 18px;

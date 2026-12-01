@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
+type InlineReview = { recipientId: string; requestKey: string; message: string };
 export interface MessageGrant {
     targetId: string;
     template: string;
@@ -13,6 +14,8 @@ export interface MessageGrant {
     pauseOnStop?: boolean;
     recoverQueued?: boolean;
     projectId?: string;
+    /** Optional exact, one-shot review dispatches approved alongside continuation. */
+    inlineReviews?: InlineReview[];
 }
 export interface Delivery {
     id: string;
@@ -37,6 +40,7 @@ interface Grant extends MessageGrant {
     revoked: boolean;
     used: number;
     lastAt?: number;
+    reviewBindings?: string[];
 }
 export interface DeliveryPort {
     activePlugin?(id: string): boolean;
@@ -45,6 +49,7 @@ export interface DeliveryPort {
         binding: string;
         projectId?: string | null;
     } | undefined;
+    reviewTarget?(id: string, projectId: string): { title: string; binding: string } | undefined;
     busy(id: string): boolean;
     dispatch(delivery: Delivery, before: () => void, settled: (state: 'completed' | 'failed' | 'cancelled', error?: string) => void): Promise<void>;
 }
@@ -191,6 +196,17 @@ export class ExtensionMessages {
             },
         });
     }
+    assertInlineReview(pluginId: string, grantId: string, sender: string, projectId: string, review: InlineReview, signal: AbortSignal) {
+        signal.throwIfAborted(); this.guard(pluginId);
+        const g = this.state.grants[grantId];
+        const index = Array.isArray(g?.inlineReviews) ? g.inlineReviews.findIndex(r => r.requestKey === review.requestKey &&
+            r.recipientId === review.recipientId && r.message === review.message) : -1;
+        const source = this.port.target(sender), target = this.port.reviewTarget?.(review.recipientId, projectId);
+        if (this.active.get(pluginId) !== signal || this.suspended.has(signal) || this.port.activePlugin?.(pluginId) === false ||
+            !g || g.pluginId !== pluginId || g.revoked || (g.expiresAt ?? 0) <= this.now() || g.targetId !== sender ||
+            g.projectId !== projectId || source?.projectId !== projectId || source.binding !== g.binding ||
+            index < 0 || !target || target.binding !== g.reviewBindings?.[index]) throw Error('Inline review approval changed or unavailable');
+    }
     prepare(pluginId: string, input: MessageGrant) {
         this.guard(pluginId);
         const spec = copy(input);
@@ -205,7 +221,19 @@ export class ExtensionMessages {
         const target = this.port.target(spec.targetId);
         if (!target || (spec.projectId !== undefined && target.projectId !== spec.projectId))
             throw Error('Target conversation unavailable or project changed');
-        return { spec, binding: target.binding, stopRevision: spec.pauseOnStop ? (this.stopRevisions.get(spec.targetId) ?? 0) : undefined, fields: [
+        const reviews = spec.inlineReviews;
+        if (reviews !== undefined && (!spec.projectId || !spec.pauseOnStop || spec.expiresAt === undefined ||
+            !Array.isArray(reviews) || reviews.length < 1 || reviews.length > 4 || reviews.some(r => !r ||
+                Object.keys(r).length !== 3 || !text(r.recipientId, 100) || r.recipientId === spec.targetId ||
+                !/^[a-f0-9]{64}$/.test(r.requestKey) || !text(r.message, 2000)) ||
+            new Set(reviews.map(r => r.requestKey)).size !== reviews.length)) throw Error('Invalid inline review authorization');
+        const reviewTargets = reviews?.map(r => {
+            const target = this.port.reviewTarget?.(r.recipientId, spec.projectId!);
+            if (!target) throw Error('Inline review target unavailable or not authorized');
+            return target;
+        });
+        return { spec, binding: target.binding, reviewBindings: reviewTargets?.map(r => r.binding),
+            stopRevision: spec.pauseOnStop ? (this.stopRevisions.get(spec.targetId) ?? 0) : undefined, fields: [
                 { label: '目标对话', value: `${target.title} (${spec.targetId})` },
                 { label: '任务内容', value: spec.template },
                 { label: '权限范围', value: '仅提交此消息；工具操作仍遵守原有授权' },
@@ -214,17 +242,19 @@ export class ExtensionMessages {
                 { label: '最短提交间隔', value: `${spec.minIntervalMs / 1000}s` },
                 { label: '最多提交', value: String(spec.maxRuns ?? '持续有效，直到撤销') },
                 ...(spec.expiresAt ? [{ label: '授权截止', value: new Date(spec.expiresAt).toISOString() }] : []),
+                ...(reviews?.map((r, i) => ({ label: `自动文字评审 ${i + 1} · ${reviewTargets![i].title} (${r.recipientId})`, value: r.message })) ?? []),
             ] };
     }
     /** Called only by the host's confirmed interaction path; not injected into plugins. */
     approve(pluginId: string, prepared: ReturnType<ExtensionMessages['prepare']>) {
         const next = this.prepare(pluginId, prepared.spec);
-        if (next.binding !== prepared.binding || next.stopRevision !== prepared.stopRevision)
+        if (next.binding !== prepared.binding || next.stopRevision !== prepared.stopRevision ||
+            JSON.stringify(next.reviewBindings) !== JSON.stringify(prepared.reviewBindings))
             throw Error('Target conversation changed; review again');
         if (Object.keys(this.state.grants).length >= 20000)
             throw Error('Authorization store capacity reached');
         const id = randomUUID();
-        this.state.grants[id] = { ...next.spec, id, pluginId, binding: next.binding, revoked: false, used: 0 };
+        this.state.grants[id] = { ...next.spec, id, pluginId, binding: next.binding, reviewBindings: next.reviewBindings, revoked: false, used: 0 };
         this.save();
         return id;
     }

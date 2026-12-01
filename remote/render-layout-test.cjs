@@ -92,34 +92,57 @@ app.whenReady().then(async () => {
     assert(layout.image.width > 0 && layout.image.left >= attachment.left && layout.image.right <= attachment.right, context);
   }
   console.log('PASS remote user messages: right-aligned adaptive bubbles and bounded attachments at 320/390/1040px');
-  win.setContentSize(390,844);
-  // Opening the software keyboard can shrink the visual viewport without
-  // changing CSS media-query height (notably on iOS).
-  await run(`(() => {
-    $('auth').hidden=true; $('workspace').hidden=false;
-    user='demo'; device='desktop'; session=''; deviceListReady=true; sessionListDevice=device;
-    devices=[{id:device,online:true}];
-    sessions=[{instanceId:'aaaaaa',title:'Searchable conversation'}];
-    sessionSearchExpanded=true; renderSessions();
-    document.documentElement.style.setProperty('--viewport-height','360px');
-    notice('连接暂时中断，请稍后重试');
-  })()`);
-  const compactHome = await run(`(() => {
-    const list=$('sessions'), row=list.querySelector('button'), sidebar=$('sidebar');
-    row.scrollIntoView({block:'nearest',behavior:'instant'});
-    const rowBounds=row.getBoundingClientRect();
-    return {listHeight:list.clientHeight,rowTop:rowBounds.top,rowBottom:rowBounds.bottom,
-      viewport:sidebar.getBoundingClientRect().bottom,overflow:getComputedStyle(sidebar).overflowY};
-  })()`);
-  assert(compactHome.listHeight >= 44 && compactHome.rowTop >= -1 && compactHome.rowBottom <= compactHome.viewport + 1,
-    `keyboard and notices must not collapse the session list: ${JSON.stringify(compactHome)}`);
-  const compactFooter = await run(`(() => {
-    $('account').scrollIntoView({block:'nearest',behavior:'instant'});
-    return $('account').getBoundingClientRect().bottom <= $('sidebar').getBoundingClientRect().bottom + 1;
-  })()`);
-  assert(compactFooter, 'account actions must remain reachable with the keyboard open');
-  await run(`document.documentElement.style.removeProperty('--viewport-height'); sessionSearchExpanded=false; notice(); renderSessions(); $('sidebar').scrollTop=0`);
-  console.log('PASS keyboard viewport: search results and account actions remain reachable');
+  win.setContentSize(390, 844);
+  // The renderer can still be at the preceding desktop width after setContentSize.
+  // Wait for both the resize and the app's visualViewport handler, which would
+  // otherwise be able to overwrite the synthetic keyboard height.
+  const readViewport = () => run(`({width:innerWidth,height:innerHeight,
+    appliedHeight:document.documentElement.style.getPropertyValue('--viewport-height')})`);
+  let viewport;
+  const resizeDeadline = Date.now() + 2000;
+  do {
+    viewport = await readViewport();
+    if (viewport.width === 390 && viewport.height === 844 && viewport.appliedHeight === '844px') break;
+    await wait(16);
+  } while (Date.now() < resizeDeadline);
+  assert.deepEqual(viewport, {width:390,height:844,appliedHeight:'844px'}, 'renderer must reach the phone viewport');
+
+  // A software keyboard can shrink the visual viewport without changing the
+  // layout viewport or CSS media queries (notably on iOS).
+  for (const theme of ['light', 'dark']) for (const home of [true, false]) {
+    const compact = await run(`(() => {
+      document.documentElement.dataset.theme='${theme}';
+      $('auth').hidden=true; $('workspace').hidden=false;
+      user='demo'; device='desktop'; session=${home ? "''" : "'aaaaaa'"};
+      deviceListReady=true; sessionListDevice=device;
+      devices=[{id:device,online:true}];
+      sessions=[{instanceId:'aaaaaa',title:'Searchable conversation'}];
+      sessionSearchExpanded=true; renderSessions(); menu(${!home});
+      document.documentElement.style.setProperty('--viewport-height','360px');
+      notice('连接暂时中断，请稍后重试');
+      const sidebar=$('sidebar'), list=$('sessions');
+      sidebar.scrollTop=0;
+      const bounds=sidebar.getBoundingClientRect();
+      const reveal = node => {
+        node.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
+        const rect=node.getBoundingClientRect();
+        return {height:rect.height,top:rect.top,bottom:rect.bottom};
+      };
+      const row=reveal(list.querySelector('.session-button'));
+      const footer=reveal($('account'));
+      return {row,footer,listHeight:list.clientHeight,top:bounds.top,bottom:bounds.bottom,
+        layoutHeight:innerHeight,inert:sidebar.inert,overflow:getComputedStyle(sidebar).overflowY};
+    })()`);
+    const context = JSON.stringify({theme,home,compact});
+    assert.equal(compact.layoutHeight, 844, context);
+    assert.equal(compact.bottom - compact.top, 360, context);
+    assert(!compact.inert && compact.overflow === 'auto' && compact.listHeight >= 44, context);
+    for (const target of [compact.row, compact.footer]) {
+      assert(target.height >= 44 && target.top >= compact.top - 1 && target.bottom <= compact.bottom + 1, context);
+    }
+  }
+  await run(`viewportSize(); session=''; sessionSearchExpanded=false; menu(false); notice(); renderSessions(); $('sidebar').scrollTop=0`);
+  console.log('PASS keyboard viewport: search results and account actions remain reachable in light/dark home and drawer');
   for(const width of [320,390,1200]) {
     win.setContentSize(width,844);await wait(80);
     await run(`user='demo';device='desktop';session='';deviceListReady=true;sessionListDevice=device;devices=[{id:device,online:true}];groups=[{id:'p',name:'论文审阅',sessionIds:['aaaaaa','bbbbbb']}];viewFilter='project:p';sessions=[{instanceId:'aaaaaa',title:'方法复核',cwd:'/workspace/main',projectExternal:false},{instanceId:'bbbbbb',title:'补充资料',cwd:'/workspace/references/非常长的外部文献目录',projectExternal:true}];renderSessions()`);

@@ -12,9 +12,10 @@ module.exports = async context => {
     configured.add(build);
   }
   await require('./mac-ripgrep.cjs').beforePack(context);
-  // Both macOS architectures use the same universal helper. Build once per
-  // electron-builder run, before either architecture copies its app files.
+  // Both macOS architectures use the same plugin JS and universal helper.
+  // Build once per electron-builder run, before either copies app files.
   if (context.electronPlatformName !== 'darwin' || prepared.has(build)) return;
+  require('./build-desktop-control.cjs').buildDesktopControl(project);
   const plugin = path.join(project, 'examples/extensions/desktop-control');
   execFileSync(process.execPath, [path.join(plugin, 'scripts/build-capture.mjs')], { cwd: plugin, stdio: 'inherit' });
   prepared.add(build);

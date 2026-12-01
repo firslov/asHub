@@ -1,6 +1,5 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
 const ts = require('typescript');
 const { integrations, projectRoot } = require('./builtin-integrations.cjs');
 
@@ -40,6 +39,11 @@ if (!noEmit) {
   // Remove stale outputs, including modules moved out of the core since the last build.
   fs.rmSync(parsed.options.outDir, { recursive: true, force: true });
   check(program.emit().diagnostics);
+  for (const asset of ['workflows/debug-workflow.py', 'workflows/python-workflow.py']) {
+    const destination = path.join(parsed.options.outDir, asset);
+    fs.mkdirSync(path.dirname(destination), { recursive: true });
+    fs.copyFileSync(path.join(projectRoot, 'src', asset), destination);
+  }
   for (const { name, source, enabled } of selected) {
     if (!enabled) continue;
     const assets = path.join(source, 'assets');
@@ -48,7 +52,3 @@ if (!noEmit) {
     }
   }
 }
-execFileSync(process.execPath, [require.resolve('typescript/bin/tsc'), ...(noEmit ? ['--noEmit'] : []), '-p', 'examples/extensions/desktop-control'], {
-  cwd: projectRoot,
-  stdio: 'inherit',
-});

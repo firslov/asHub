@@ -26,7 +26,11 @@ const { once } = require('node:events');
     const sid = (await (await fetch(base+'/sessions',{method:'POST',body:JSON.stringify({cwd:e.dir})})).json()).instanceId;
     await fetch(base+`/${sid}/submit`,{method:'POST',body:JSON.stringify({query:'question'})}); await began;
     reader=(await fetch(base+`/events?subs=${sid}:all`,{signal:AbortSignal.timeout(10000)})).body.getReader();
-    await readTo('hub:replay-done'); proceed(); await readTo('agent:processing-done'); await reader.cancel();
+    const liveReplay = await readTo('hub:replay-done');
+    const liveEnd = liveReplay.split('\n').filter(s=>s.startsWith('data: ')).map(s=>JSON.parse(s.slice(6)))
+      .find(frame=>frame.meta.name==='hub:replay-done');
+    assert(liveEnd?.payload?.activity === true, 'the Hub marks live activity independently of the replay contents');
+    proceed(); await readTo('agent:processing-done'); await reader.cancel();
     reader=(await fetch(base+`/events?subs=${sid}:all`,{signal:AbortSignal.timeout(10000)})).body.getReader();
     const text=await readTo('hub:replay-done');
     const frames=text.split('\n').filter(s=>s.startsWith('data: ')).map(s=>JSON.parse(s.slice(6)));

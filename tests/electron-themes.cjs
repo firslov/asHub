@@ -19,7 +19,8 @@ async function seed() {
   document.querySelector('.app').style.setProperty('--sidebar-w', '240px');
   document.querySelector('.session-head').hidden = true;
   document.querySelector('#conn').textContent = '';
-  document.querySelector('#version-label').textContent = 'v0.21.0';
+  document.querySelector('#version-current').textContent = 'v0.21.0';
+  document.querySelector('#version-current').classList.remove('checking');
   const tabs = document.querySelector('#session-tabs'); tabs.hidden = false;
   tabs.innerHTML = '<button class="session-tab active" role="tab" aria-selected="true">设计与实现</button><button class="session-tab" role="tab" aria-selected="false">资料整理</button>';
   document.querySelector('.sidebar-view-label').textContent = '会话';

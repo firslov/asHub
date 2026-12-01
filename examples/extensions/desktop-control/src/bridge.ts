@@ -47,30 +47,38 @@ export function registerDesktopBridge(ctx: any, service: DesktopService): void {
           async withWindow<T>(options: { windowId: number; goal: string; signal: AbortSignal }, fn: (port: any) => Promise<T>): Promise<T> {
             check(); if (running) throw Error('Desktop consumer already has a task');
             if (typeof options.goal !== 'string' || !options.goal.trim() || options.goal.length > 500) throw Error('Invalid desktop goal');
-            running = true; active = new AbortController();
-            const signal = AbortSignal.any([options.signal, active.signal, lifetime.signal, consumerSignal, closed.signal, service.cancellationSignal]);
-            let valid = true;
+            running = true; const operation = active = new AbortController();
+            let lease: Awaited<ReturnType<DesktopService['acquireLease']>> | undefined;
+            let failure: { error: unknown } | undefined;
             const timings = { windowDiscoveryMs: 0, approvalMs: 0, acquisitionMs: 0, observeMs: 0, screenshotMs: 0, inputMs: 0, captures: 0, reusedObservations: 0 };
-            const call = async (name: Parameters<DesktopService['call']>[1], args: Record<string, unknown>) => {
-              check(); signal.throwIfAborted(); if (!valid) throw Error('Window handle expired');
-              return service.call(owner, name, args, signal);
-            };
             try {
+              if (!(options.signal instanceof AbortSignal)) throw Error('Desktop operation requires an AbortSignal');
+              const syncing = service.syncSettings();
+              const requestSignal = AbortSignal.any([options.signal, operation.signal, lifetime.signal, consumerSignal, closed.signal, service.cancellationSignal]);
+              await syncing;
+              requestSignal.throwIfAborted();
               let started = performance.now();
-              const available = await service.windows(bundleId, signal);
+              const available = await service.windows(bundleId, requestSignal);
+              requestSignal.throwIfAborted();
               timings.windowDiscoveryMs = performance.now() - started;
               const window = available.windows.find((w: any) => w.window_id === options.windowId);
               if (!window) throw Error('Select an existing window');
               started = performance.now();
               const permission: any = await abortable(ctx.bus.emitPipeAsync('permission:request', {
-                signal, kind: `desktop-control:${bundleId}`, title: `Desktop control · ${bundleId}`,
+                signal: requestSignal, kind: `desktop-control:${bundleId}`, title: `Desktop control · ${bundleId}`,
                 description: `${describeDesktopWindow(window)}\n${options.goal}\nRead and operate this window. Local screenshots may be analyzed and relevant text returned to the model.`,
                 metadata: { application: bundleId, windowId: options.windowId },
-              }), signal);
+              }), requestSignal);
               timings.approvalMs = performance.now() - started;
-              signal.throwIfAborted(); if (permission?.decision?.outcome !== 'approved') throw Error('Desktop control was not approved');
+              requestSignal.throwIfAborted(); if (permission?.decision?.outcome !== 'approved') throw Error('Desktop control was not approved');
               started = performance.now();
-              const acquired = await service.acquire(owner, bundleId, options.windowId, signal);
+              lease = await service.acquireLease(owner, bundleId, options.windowId, requestSignal);
+              const signal = AbortSignal.any([requestSignal, lease.signal]);
+              signal.throwIfAborted();
+              const call = async (name: Parameters<DesktopService['call']>[1], args: Record<string, unknown>) => {
+                check(); signal.throwIfAborted();
+                return service.call(owner, name, args, signal);
+              };
               timings.acquisitionMs = performance.now() - started;
               // Reuse only the immediately preceding, same-task observation, once.
               // Every capture still requests a new screenshot; driver stale-state checks remain in place.
@@ -79,7 +87,7 @@ export function registerDesktopBridge(ctx: any, service: DesktopService): void {
                 observed = state?.window_id === options.windowId && typeof state.snapshot === 'string'
                   ? { snapshot: state.snapshot, at: performance.now() } : undefined;
               };
-              remember(acquired);
+              remember(lease.observation);
               let frame: { id: string; snapshot: string; at: number } | undefined;
               const port = {
                 windowId: options.windowId, signal, timings,
@@ -121,8 +129,20 @@ export function registerDesktopBridge(ctx: any, service: DesktopService): void {
                   throw Error('Unsupported desktop input');
                 },
               };
-              const result = await fn(port); signal.throwIfAborted(); return result;
-            } finally { valid = false; active?.abort(); await service.finish(owner); active = undefined; running = false; }
+              const result = await abortable(fn(port), signal);
+              signal.throwIfAborted(); return result;
+            } catch (error) {
+              failure = { error }; throw error;
+            } finally {
+              try {
+                const releasing = lease ? lease.release() : service.finish(owner);
+                operation.abort();
+                await releasing;
+              } catch (releaseError) {
+                if (failure) throw new AggregateError([failure.error, releaseError], 'Desktop operation and release failed');
+                throw releaseError;
+              } finally { active = undefined; running = false; }
+            }
           },
         };
         const close = () => { void client.close(); };

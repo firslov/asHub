@@ -320,6 +320,90 @@ app
       await ui('switchTo("aaaaaa")');
       await until(() => win.contentView.children.length > 0);
 
+      await ok('browser_open', { url: host + '/form' });
+      const keptGuest = guest();
+      const splitWidth = await ui("document.querySelector('main').getBoundingClientRect().width");
+      await keptGuest.executeJavaScript("document.querySelector('#description').value='unsaved draft'");
+      const restoredEntry = () => ui("!document.querySelector('.browser-restore').hidden && document.querySelector('.browser-pane').hidden && !document.querySelector('main').classList.contains('with-browser-pane')");
+      await ui("document.querySelector('.browser-keep').focus()");
+      service.turnSettled('aaaaaa');
+      assert.equal(guest(), undefined, 'the host detaches the native view immediately');
+      service.mount(win, 'aaaaaa', {x: 600, y: 60, width: 400, height: 460});
+      assert.equal(guest(), undefined, 'stale layout cannot remount a collapsed page');
+      await until(restoredEntry);
+      assert(await ui("document.activeElement.matches('.browser-restore')"));
+      assert((await ui("document.querySelector('main').getBoundingClientRect().width")) > splitWidth + 200, 'chat reclaims the split width');
+      await ui('switchTo("bbbbbb")');
+      await until(() => ui("document.querySelector('.browser-restore').hidden"));
+      await ui('switchTo("aaaaaa")');
+      await until(restoredEntry);
+      const reopen = async () => {
+        await ui("document.querySelector('.browser-restore').focus();document.querySelector('.browser-restore').click()");
+        await until(() => guest()?.id === keptGuest.id);
+      };
+      win.setContentSize(800, 750);
+      await until(() => ui('innerWidth === 800'));
+      await reopen();
+      assert(await ui("document.querySelector('.browser-pane').dataset.view==='web' && document.activeElement.matches('.browser-keep')"));
+      assert.equal(await keptGuest.executeJavaScript("document.querySelector('#description').value"), 'unsaved draft');
+      win.setContentSize(640, 750);
+      await until(() => ui('innerWidth === 640'));
+      const compactHeader = await ui(`(()=>{
+        const rect = name => document.querySelector('.browser-' + name).getBoundingClientRect();
+        const keep = rect('keep'), back = rect('back'), origin = rect('origin'), close = rect('close');
+        const center = r => r.top + r.height / 2;
+        return { navigationRow: Math.abs(center(keep) - center(back)) < 2,
+          noOverlap: origin.right <= keep.left, visible: keep.right <= innerWidth && close.right <= innerWidth };
+      })()`);
+      assert.deepEqual(compactHeader, {navigationRow:true, noOverlap:true, visible:true}, 'pin control must fit in the compact navigation row');
+      win.setContentSize(720, 750);
+      await ui("document.querySelector('.app').style.setProperty('--sidebar-w','480px')");
+      await until(() => ui("innerWidth===720 && document.querySelector('.browser-pane').getBoundingClientRect().width<300"));
+      const crampedHeader = await ui(`(()=>{
+        const header=document.querySelector('.browser-pane header'), edge=header.getBoundingClientRect();
+        return ['.browser-web','.browser-mode','.browser-keep','.browser-close'].every(selector=>{
+          const control=header.querySelector(selector), r=control.getBoundingClientRect();
+          return r.width>0 && r.left>=edge.left && r.right<=edge.right && control.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2));
+        });
+      })()`);
+      assert(crampedHeader,'keep, switch, manual, and close controls must be reachable when the sidebars consume the viewport');
+      await ui("document.querySelector('.app').style.removeProperty('--sidebar-w')");
+      win.setContentSize(1440, 750);
+      await until(() => ui('innerWidth === 1440'));
+      service.turnSettled('aaaaaa');
+      assert(!service.status('aaaaaa').collapsed, 'an unrelated turn must not collapse a page the user reopened');
+      await ui("document.querySelector('.browser-keep').click()");
+      await until(() => service.status('aaaaaa').keepOpen);
+      await ok('browser_observe', {});
+      service.turnSettled('aaaaaa');
+      assert(!service.status('aaaaaa').collapsed, 'explicit keep-open wins');
+      await ui("document.querySelector('.browser-keep').click()");
+      await until(() => !service.status('aaaaaa').keepOpen);
+      await ok('browser_observe', {});
+      service.control('aaaaaa', 'manual', keptGuest.id);
+      service.turnSettled('aaaaaa');
+      assert(!service.status('aaaaaa').collapsed, 'manual control wins');
+      service.control('aaaaaa', 'resume', keptGuest.id);
+      const approvalPage = await ok('browser_observe', {});
+      decision = () => null;
+      const approvals = events.length;
+      const pendingFillApproval = call(a, 'browser_act', {action:'fill', ref:item(approvalPage, '说明'), value:'not authorized'});
+      await until(() => events.length > approvals);
+      service.turnSettled('aaaaaa');
+      assert(!service.status('aaaaaa').collapsed, 'wait for the operation, including its approval');
+      a.decidePermission(events.at(-1).requestId, 'denied', true);
+      assert((await pendingFillApproval).isError);
+      await until(restoredEntry);
+      decision = () => true;
+      // The next task can use the retained page without a navigation or reload.
+      const beforeReuse = visits.length;
+      await ok('browser_observe', {});
+      await until(() => guest()?.id === keptGuest.id);
+      assert.equal(visits.length, beforeReuse);
+      assert.equal(await keptGuest.executeJavaScript("document.querySelector('#description').value"), 'unsaved draft');
+      await ok('browser_open', { url: host + '/docs' });
+      console.log('PASS turn settlement: auto-collapse, no stale remount, compact keyboard restore, unsaved draft, keep-open, manual and approval protection');
+
       // Native child views are above HTML regardless of the overlay's CSS z-index.
       await ui("import('/js/updater.js').then(()=>true)");
       win.webContents.send('update-downloaded', '0.21.2');
@@ -990,7 +1074,16 @@ app
       const selected = await ok('browser_upload', {ref:item(page,'文件上传'),sourcePath:'browser-source.txt'});
       assert.equal(selected.status,'verified');assert.equal(events.at(-1).browser.action,'upload');
       page = await ok('browser_observe', {});
-      const downloaded = await ok('browser_download', {ref:item(page,'下载成果')});
+      decision = approval => approval.manualOnly ? null : true;
+      const downloadApprovalStart = events.length;
+      const downloadResult = ok('browser_download', {ref:item(page,'下载成果')});
+      await until(() => events.length > downloadApprovalStart && events.at(-1).manualOnly);
+      service.turnSettled('aaaaaa');
+      assert(!service.status('aaaaaa').collapsed, 'keep the page visible during file confirmation');
+      a.decidePermission(events.at(-1).requestId, 'approved', true);
+      const downloaded = await downloadResult;
+      decision = () => true;
+      assert(service.status('aaaaaa').collapsed, 'collapse only after the confirmed file is saved');
       assert.equal(downloaded.status,'completed');assert.equal(events.at(-1).manualOnly,true);assert.equal(downloaded.triggerVerified,false);
       assert.equal(fs.readFileSync(downloaded.path,'utf8'),'installed result');
       console.log('PASS installed browser ZIP: real AshBridge write/upload/download tools, scoped approval, cwd binding and completed artifact');

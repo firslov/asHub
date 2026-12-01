@@ -127,7 +127,7 @@
 
 /* ── Main-area linkage (replaces .app:has(.prompt-overlay.open)) ──── */
 .app:has(#prompt-overlay:not([hidden])) .live-wrap .terminal {
-  margin-right: calc(var(--space-3) + var(--drawer-w));
+  margin-right: calc(var(--drawer-gutter) + var(--drawer-reserve));
 }
 
 .prompt-seg-wrap { padding: 14px 20px 0; border-bottom: 0; }

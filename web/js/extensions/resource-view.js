@@ -44,6 +44,7 @@ export function validateResourceView(v) {
     for (const r of v.rows) {
         if ((r.section !== undefined && !text(r.section, 120)) || (r.inlineActions !== undefined && typeof r.inlineActions !== 'boolean')) throw Error('Invalid row presentation');
         if (r.qr !== undefined && !validQr(r.qr)) throw Error('Invalid QR code');
+        if (r.rowId !== undefined && (!text(r.rowId, 200) || !r.rowId.trim())) throw Error('Invalid row identity');
         if (r.conversationId !== undefined && (!text(r.conversationId, 100) || !/^[-a-zA-Z0-9]+$/.test(r.conversationId)))
             throw Error('Invalid conversation reference');
         if (!text(r.title, 200) || !text(r.detail ?? '') || !text(r.status ?? '', 300) || !Array.isArray(r.actions) || r.actions.length > 8)
@@ -91,9 +92,11 @@ export function validateResourceView(v) {
 }
 /** Generic bounded records/forms/actions; all content is text, never plugin HTML. */
 export function mountResource(container, feature, resourceId, options = {}) {
-    const base = `/api/plugin-resources/${encodeURIComponent(feature.pluginId)}/${encodeURIComponent(resourceId)}`;
+    const base = `/api/plugin-resources/${encodeURIComponent(feature.pluginId)}/${encodeURIComponent(resourceId)}` +
+        (options.projectId ? '?projectId=' + encodeURIComponent(options.projectId) : '');
     let disposed = false, busy = false, refreshing = true, view, editing = false, epoch = 0;
-    let reviewDialog = null, reviewing = false, renderedLocale, readDraft, reviewDraft;
+    let reviewDialog = null, reviewing = false, renderedLocale, readDraft, reviewDraft, reviewOrigin;
+    const focusKeys = new WeakMap();
     const noticeId = 'resource-toggle-status-' + (++noticeSequence);
     const restoreToggleFocus = () => queueMicrotask(() => {
         // Replacing a switch or removing its dialog loses focus. Restore only
@@ -108,6 +111,48 @@ export function mountResource(container, feature, resourceId, options = {}) {
     feedback.setAttribute('aria-live', 'polite');
     const content = node('div', 'extension-resource');
     container.append(content, feedback);
+    const fullyVisible = el => {
+        const { top, right, bottom, left, width, height } = el.getBoundingClientRect();
+        const viewport = document.documentElement;
+        if (!width || !height || top < 0 || left < 0 || right > viewport.clientWidth || bottom > viewport.clientHeight ||
+            getComputedStyle(el).visibility !== 'visible') return false;
+        for (let parent = el.parentElement; parent && parent !== viewport; parent = parent.parentElement) {
+            const { overflowX, overflowY } = getComputedStyle(parent);
+            if (overflowX === 'visible' && overflowY === 'visible') continue;
+            const rect = parent.getBoundingClientRect();
+            const x = rect.left + parent.clientLeft, y = rect.top + parent.clientTop;
+            if ((overflowX !== 'visible' && (left < x || right > x + parent.clientWidth)) ||
+                (overflowY !== 'visible' && (top < y || bottom > y + parent.clientHeight))) return false;
+        }
+        return true;
+    };
+    const restoreResourceFocus = (previous, revealFocus = false, wasVisible = false) => {
+        if (options.inlineToggle || !previous || disposed || document.activeElement !== document.body)
+            return;
+        const usable = el => el && !el.disabled && el.getClientRects().length &&
+            !el.closest('[hidden], details:not([open]) > :not(summary)');
+        const key = focusKeys.get(previous);
+        let target = content.contains(previous) && usable(previous) ? previous : null;
+        if (!target && key) {
+            const matches = [...content.querySelectorAll('button,input,select,textarea,summary,a.extension-resource-link')]
+                .filter(el => focusKeys.get(el) === key && !el.disabled && !el.closest('[hidden]'));
+            // A generic view can omit rowId. Do not pick an arbitrary link when
+            // multiple rows share the same fallback identity and conversation.
+            const match = previous.matches('a.extension-resource-link') && matches.length !== 1 ? null : matches[0];
+            if (match) {
+                // Reveal actions in rebuilt menus, but leave a focused summary's own menu closed.
+                for (let menu = match.matches('summary') ? null : match.closest('details'); menu && content.contains(menu); menu = menu.parentElement.closest('details'))
+                    menu.open = true;
+                if (usable(match)) target = match;
+            }
+        }
+        const revealDisplaced = wasVisible && target && !fullyVisible(target);
+        target ||= [...content.querySelectorAll(':scope > .extension-resource-actions > button')].find(usable) || content;
+        if (target === content) content.tabIndex = -1;
+        target.focus({ preventScroll: !revealFocus });
+        if (revealDisplaced && document.activeElement === target)
+            target.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+    };
     if(options.inlineToggle)container.classList.add('resource-toggle-host');
     const request = async (body, locale = lang.value) => {
         // Only reads get a deadline: an uncertain mutation must never be retried as a read.
@@ -127,25 +172,32 @@ export function mountResource(container, feature, resourceId, options = {}) {
             clearTimeout(timer);
         }
     };
-    const button = (a) => { const b = node('button', 'p-btn extension-resource-action', a.label); b.type = 'button'; b.addEventListener('click', async () => {
-        if (a.copyText === undefined) { void send({ action: a.id, values: a.values }, a.pendingLabel); return; }
+    const button = (a, row) => { const b = node('button', 'p-btn extension-resource-action', a.label); b.type = 'button';
+    // Top-level actions can share an ID (Previous/Next). Use the label to
+    // distinguish them without tying focus to values that change on each page.
+    focusKeys.set(b, JSON.stringify(row ? ['row', row.title, a.id, a.values] : ['action', a.id, a.label]));
+    b.addEventListener('click', async () => {
+        if (a.copyText === undefined) { void send({ action: a.id, values: a.values }, a.pendingLabel, b); return; }
         try { await navigator.clipboard.writeText(a.copyText); if (!disposed) feedback.textContent = local('已复制', 'Copied'); }
         catch { if (!disposed) feedback.textContent = local('复制失败，请手动复制显示的地址', 'Copy failed; copy the displayed address manually'); }
     }); return b; };
     const cancelReview = () => {
         const draft = reviewDraft;
-        reviewDraft = undefined;
+        const origin = content.contains(document.activeElement) ? reviewOrigin ?? document.activeElement : null;
+        reviewDraft = reviewOrigin = undefined;
         closeReview(); reviewing = false; editing = false;
-        render(view, draft);
+        render(view, draft, origin, true);
         syncLocale();
     };
-    const display = (data, locale, draft) => {
+    const display = (data, locale, draft, origin) => {
         if (disposed)
             return;
         feedback.textContent = '';
         if (data.confirmation) {
             reviewing = true;
             reviewDraft = readDraft?.();
+            reviewOrigin = origin;
+            const focusPreview = document.activeElement === document.body || content.contains(document.activeElement);
             editing = true;
             let target=content;
             if(options.inlineToggle){
@@ -176,6 +228,10 @@ export function mountResource(container, feature, resourceId, options = {}) {
             const actions = node('div', 'extension-resource-actions extension-resource-confirm');
             const yes = node('button', 'p-btn-primary', local('确认', 'Confirm')), no = node('button', 'p-btn', local('取消', 'Cancel'));
             yes.type = no.type = 'button';
+            // Holding Enter on the previous action must not approve its preview.
+            yes.addEventListener('keydown', event => {
+                if (event.key === 'Enter' && event.repeat) event.preventDefault();
+            });
             yes.addEventListener('click', () => void send({ confirm: data.confirmation.id }));
             no.addEventListener('click', cancelReview);
             actions.append(no, yes);
@@ -186,14 +242,18 @@ export function mountResource(container, feature, resourceId, options = {}) {
                 reviewDialog.append(title, target, footer);
                 document.body.append(reviewDialog);
                 reviewDialog.showModal();
-            } else target.append(actions);
-            yes.focus({ preventScroll: !!reviewDialog });
+                yes.focus({ preventScroll: true });
+            } else {
+                target.append(actions);
+                title.tabIndex = -1;
+                if (focusPreview) title.focus();
+            }
             return;
         }
         const next = validateResourceView(data.view);
         closeReview();
         reviewing = false;
-        reviewDraft = undefined;
+        reviewDraft = reviewOrigin = undefined;
         renderedLocale = locale;
         options.onTitle?.(next.title);
         if (!editing && view && JSON.stringify(next) === JSON.stringify(view))
@@ -201,10 +261,12 @@ export function mountResource(container, feature, resourceId, options = {}) {
         view = next;
         render(view, draft);
     };
-    const send = async (body, pendingLabel) => {
+    const send = async (body, pendingLabel, trigger) => {
         if (busy || disposed)
             return;
-        const focused = content.contains(document.activeElement) || reviewDialog?.contains(document.activeElement);
+        const active = document.activeElement;
+        const focused = content.contains(active) || reviewDialog?.contains(active);
+        const origin = reviewing ? reviewOrigin : trigger ?? (focused ? active : undefined);
         const locale = lang.value;
         busy = true;
         ++epoch;
@@ -215,7 +277,7 @@ export function mountResource(container, feature, resourceId, options = {}) {
         try {
             const data = await request(body, locale);
             busy = false;
-            display(data, locale);
+            display(data, locale, undefined, origin);
             if (!disposed && !data.confirmation && data.view?.openConversation && options.onComplete)
                 await options.onComplete(data.view.openConversation);
         }
@@ -231,14 +293,20 @@ export function mountResource(container, feature, resourceId, options = {}) {
             // An unchanged response may reuse the DOM; restore only applicable controls.
             for (const el of [...content.querySelectorAll('button,input,select,textarea'),...(reviewDialog?.querySelectorAll('button,input,select,textarea')??[])])
                 el.disabled = el.dataset.unavailable === 'true' || (!!reviewDialog && content.contains(el)) || !!el.closest('.plugin-config-label[hidden]');
-            if (focused) restoreToggleFocus();
+            if (focused) {
+                restoreToggleFocus();
+                if (!reviewing) restoreResourceFocus(origin);
+            }
             syncLocale();
         }
     };
-    const render = (v, draft) => {
+    const render = (v, draft, previous, revealFocus = false) => {
         if (!v || disposed)
             return;
         const focused = content.contains(document.activeElement);
+        if (previous === undefined && focused) previous = document.activeElement;
+        // Sample before rebuilding: background refresh should only reveal focus it displaced.
+        const wasVisible = !options.inlineToggle && !revealFocus && focused && previous === document.activeElement && fullyVisible(previous);
         content.replaceChildren();
         const compact = v.form?.compact === true;
         content.classList.toggle('extension-resource-compact', compact);
@@ -293,6 +361,7 @@ export function mountResource(container, feature, resourceId, options = {}) {
             };
             for (const f of v.form.fields) {
                 const label = node(f.type === 'directories' ? 'div' : 'label', 'plugin-config-label', f.label), control = node(f.type === 'textarea' || f.type === 'directories' ? 'textarea' : f.type === 'select' ? 'select' : 'input', 'p-input extension-field');
+                focusKeys.set(control, JSON.stringify(['field', v.form.action, f.id, f.type]));
                 if (f.type === 'select')
                     for (const o of f.options) {
                         const opt = node('option', '', o.label);
@@ -374,6 +443,7 @@ export function mountResource(container, feature, resourceId, options = {}) {
                 form.append(advanced);
             const save = node('button', 'p-btn-primary', v.form.submit);
             save.type = 'submit';
+            focusKeys.set(save, JSON.stringify(['submit', v.form.action]));
             form.append(save);
             appendGuidance(form, undefined);
             form.addEventListener('change', visibility);
@@ -394,7 +464,7 @@ export function mountResource(container, feature, resourceId, options = {}) {
                 const previous = draft?.action === v.form.action ? [...draft.fields].find(([, field]) => field.focused) : undefined;
                 if (previous) {
                     const next = controls.get(previous[0]);
-                    if (next?.type === previous[1].type && !next.control.disabled) {
+                    if (document.activeElement === document.body && next?.type === previous[1].type && !next.control.disabled) {
                         next.control.focus({ preventScroll: true });
                         if (typeof previous[1].start === 'number' && typeof next.control.setSelectionRange === 'function')
                             next.control.setSelectionRange(previous[1].start, previous[1].end);
@@ -426,30 +496,33 @@ export function mountResource(container, feature, resourceId, options = {}) {
             if (r.conversationId) {
                 const link = node('a', 'extension-resource-link', local('查看对话', 'Open conversation'));
                 link.href = '/' + encodeURIComponent(r.conversationId);
+                focusKeys.set(link, JSON.stringify(['conversation', r.rowId ?? [r.section, r.title], r.conversationId]));
                 if(options.openConversation) link.addEventListener('click',e=>{e.preventDefault();options.openConversation(r.conversationId);});
                 row.append(link);
             }
             // Reference an existing action; presentation never adds authority.
             if (r.inlineActions) {
                 const controls = node('div', 'extension-resource-actions extension-resource-inline-actions');
-                for (const a of r.actions) controls.append(button(a));
+                for (const a of r.actions) controls.append(button(a, r));
                 row.append(controls); sectionRows.append(row); continue;
             }
             const primary = r.actions.find(a => a.id === r.primaryAction);
-            if (primary) row.append(button(primary));
+            if (primary) row.append(button(primary, r));
             const secondary = r.actions.filter(a => a !== primary);
             const menu = node('details', 'extension-resource-menu');
             const summary = node('summary', '', local('更多', 'More'));
+            focusKeys.set(summary, JSON.stringify(['more', r.title, secondary.map(a => [a.id, a.values])]));
             menu.append(summary);
             const menuActions = node('div', 'extension-resource-menu-actions');
             for (const a of secondary)
-                menuActions.append(button(a));
+                menuActions.append(button(a, r));
             menu.append(menuActions);
             if (secondary.length)
                 row.append(menu);
             sectionRows.append(row);
         }
         content.append(rows);
+        restoreResourceFocus(previous, revealFocus, wasVisible);
     };
     const refresh = async (forLocale = false) => {
         if (disposed || busy || refreshing || reviewing || (!forLocale && (editing || document.hidden || container.closest('[hidden]'))))

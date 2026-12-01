@@ -13,6 +13,7 @@ interface ProjectRuntime {
   sessions: Map<string, Session>;
   events: HostEvents;
   deleteSession(id: string): Promise<void>;
+  sessionChanging?(id: string): boolean;
   expandHome(value: string): string;
 }
 
@@ -59,6 +60,7 @@ export class ProjectService extends ProjectStore {
     if (input.action === 'delete' && input.deleteConversations === true) {
       const project = this.list().find(p => p.id === input.id);
       if (!project) throw new Error('Project no longer exists');
+      if (project.sessionIds.some(id => this.runtime.sessionChanging?.(id))) throw new Error('Conversation operation in progress');
       this.deleting = true;
       try {
         for (const id of project.sessionIds) await this.runtime.deleteSession(id);

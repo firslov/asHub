@@ -105,7 +105,13 @@ app.whenReady().then(async () => {
   await wait(`document.querySelectorAll('.project-model-option').length===3`);
   await js(`document.querySelectorAll('.project-model-option')[1].click()`);
   assert.deepEqual(await js(`Array.from(document.querySelectorAll('.project-choices')[0].children,b=>b.textContent)`),['默认','low','high','max']);
-  await js(`document.querySelectorAll('.project-choices')[0].lastChild.click();document.querySelectorAll('.project-choices')[1].lastChild.click();document.querySelector('dialog .primary').click()`);
+  for (const group of [0, 1]) {
+   await js(`document.querySelectorAll('.project-choices')[${group}].lastChild.focus()`);
+   win.webContents.sendInputEvent({type:'keyDown',keyCode:'Space'});
+   win.webContents.sendInputEvent({type:'keyUp',keyCode:'Space'});
+   await wait(`document.activeElement===document.querySelectorAll('.project-choices')[${group}].lastChild && document.activeElement.getAttribute('aria-pressed')==='true'`);
+  }
+  await js(`document.querySelector('dialog .primary').click()`);
   await wait(`!document.querySelector('dialog .primary').disabled`);
   assert.deepEqual(submissions[2],{projectId:'project',cwd:'/workspace/research',isolated:true,title:'文献复核',model:'gpt-6-astra',provider:'codex',thinking:'max',proxyEnabled:false});
   await js(`document.querySelector('.project-model-toggle').click();document.querySelectorAll('.project-model-option')[2].click()`);
@@ -179,10 +185,21 @@ app.whenReady().then(async () => {
   await js(`document.querySelector('#sessions [data-session-id="bbbbbb"] .session-edit').click()`);
   assert.equal(await js(`document.querySelector('#sessions .session-title-edit').value`),'Pinned','reused row opened a stale title');
   await js(`document.querySelector('#sessions .session-title-edit').dispatchEvent(new Event('blur'))`);
-  await js(`document.querySelector('#sessions [data-session-id="bbbbbb"] .session-close').click()`);
-  assert((await js(`document.querySelector('#sessions [data-session-id="bbbbbb"] .session-close').title`)).includes('Pinned'),'delete confirmation uses a stale title');
-  await js(`document.querySelector('#sessions [data-session-id="bbbbbb"] .session-archive-btn').click()`);
-  assert((await js(`document.querySelector('#sessions [data-session-id="bbbbbb"] .session-archive-btn').title`)).includes('Pinned'),'archive confirmation uses a stale title');
+  for (const control of ['session-close', 'session-archive-btn']) {
+   const button = `document.querySelector('#sessions [data-session-id="bbbbbb"] .${control}')`;
+   await js(`${button}.focus()`);
+   win.webContents.sendInputEvent({type:'keyDown',keyCode:'Enter'});
+   win.webContents.sendInputEvent({type:'char',keyCode:'\r'});
+   await wait(`!!document.querySelector('.sidebar-action-dialog[open]')`);
+   assert.match(await js(`document.querySelector('.sidebar-action-dialog h2').textContent`), /Pinned/);
+   assert(await js(`document.activeElement.matches('.sidebar-action-dialog [autofocus]')`),'destructive confirmation defaults to Cancel');
+   await js(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',repeat:true,bubbles:true,cancelable:true}))`);
+   assert(await js(`!!document.querySelector('.sidebar-action-dialog[open]')`),'held Enter leaves confirmation open');
+   win.webContents.sendInputEvent({type:'keyUp',keyCode:'Enter'});
+   win.webContents.sendInputEvent({type:'keyDown',keyCode:'Escape'});
+   win.webContents.sendInputEvent({type:'keyUp',keyCode:'Escape'});
+   await wait(`!document.querySelector('.sidebar-action-dialog[open]') && document.activeElement===${button}`);
+  }
   sessions[1].title='Live title';
   await js(`import('/js/sidebar.js').then(m=>m.updateSessionTitle('bbbbbb','Live title'))`);
   await js(`document.querySelector('#sessions [data-session-id="bbbbbb"] .session-edit').click()`);
@@ -223,6 +240,28 @@ app.whenReady().then(async () => {
   sessions[1].projectId='project'; await refresh('bbbbbb');
   assert.equal(await js(`!!document.querySelector('#sessions .session-title-edit')`),false);
   console.log('PASS project creation, confirmed deletion/failure/retry/tab cleanup, sidebar creation/activity/buckets/pinning/rename order');
+
+  const refreshedSelection = await js(`(async()=>{
+    const {initUnifiedSidebarSearch}=await import('/js/sidebar-unified-search.js');
+    const host=document.createElement('div'), input=document.createElement('input'), results=document.createElement('div');
+    Object.assign(host.style,{position:'fixed',inset:'80px auto auto 0',width:'240px',zIndex:'999'});
+    Object.assign(results.style,{height:'96px',overflow:'auto'});
+    results.id='fixture-search-results'; host.append(input,results); document.body.append(host);
+    try {
+      const chosen=[];
+      const search=initUnifiedSidebarSearch({input,results,onSelect:hit=>chosen.push(hit.id),onDismiss:()=>{}});
+      const rows=Array.from({length:24},(_,i)=>({instanceId:'live-'+i,title:'Entry '+i,lastModified:100-i}));
+      const option=()=>document.getElementById(input.getAttribute('aria-activedescendant'));
+      const visible=()=>{const row=option().getBoundingClientRect(),box=results.getBoundingClientRect();return row.top>=box.top && row.bottom<=box.bottom;};
+      input.focus(); search.update([],rows); search.open(); search.setQuery('Entry');
+      const before=visible();
+      search.update([],rows.map((row,i)=>i?row:{...row,lastModified:1}));
+      const after=visible();
+      input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+      return {before,after,chosen,focused:document.activeElement===input};
+    } finally {host.remove();}
+  })()`);
+  assert.deepEqual(refreshedSelection,{before:true,after:true,chosen:['live-0'],focused:true},'live sidebar search keeps the keyboard selection visible across reordering');
 
   const countBefore = sessions.length;
   for (let p = 0; p < 40; p++) {

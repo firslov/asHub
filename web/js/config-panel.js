@@ -397,7 +397,15 @@ configProvider?.addEventListener("change", () => {
   setConfigReady(configReady);
 });
 
+let configOpener = null;
 export const setConfigOpen = async (on) => {
+  const wasOpen = !configOverlay.hidden;
+  // Like other drawers, publish the layout state directly on the shell.
+  document.querySelector('.app')?.classList.toggle('config-open', on);
+  if (on && !wasOpen) {
+    const active = document.activeElement;
+    configOpener = active && active !== document.body && !configOverlay.contains(active) ? active : configToggle;
+  }
   credentialEdits.clear();
   inferDefaultFromKey = true;
   const generation = ++configLoadGeneration;
@@ -407,6 +415,7 @@ export const setConfigOpen = async (on) => {
     panelProviderCatalog = null;
     configOverlay.removeAttribute("hidden");
     configToggle?.classList.add("active");
+    if (!wasOpen) configClose?.focus();
 
     configLoadState.hidden = false;
     configLoadMessage.textContent = t("loading");
@@ -460,8 +469,16 @@ export const setConfigOpen = async (on) => {
       } catch {}
     }
   } else {
+    const active = document.activeElement;
+    const returnFocus = wasOpen && (!active || active === document.body || configOverlay.contains(active));
     configOverlay.setAttribute("hidden", "");
     configToggle?.classList.remove("active");
+    const opener = configOpener;
+    configOpener = null;
+    if (returnFocus) {
+      if (opener?.isConnected) opener.focus();
+      if (document.activeElement !== opener) configToggle?.focus();
+    }
   }
 };
 

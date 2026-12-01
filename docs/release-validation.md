@@ -29,6 +29,13 @@ The workflows enforce these dependencies internally. Repository branch-protectio
 settings can additionally require `Core checks` and `Kernel compatibility`; those
 settings are not changed by this code.
 
+### Desktop Control build
+
+`npm run build` and `npm run typecheck` do not require the desktop-control
+plugin sources. Use `npm run build:desktop-control` to compile that plugin
+separately. The macOS pack hook still compiles the plugin and its native capture
+helper for the standard release; Windows and Linux packaging skip both.
+
 ### Build without optional integrations
 
 A normal `npm run build` includes every built-in integration present under

@@ -1,16 +1,7 @@
 /* config.css — Settings panel (right drawer, unified --panel-w width).
    Shared primitives (.p-*) live in ../panels.css. The legacy .config-overlay /
    .config-modal / .config-input / ... rules in ../live.css are dead for this
-   panel (markup no longer carries those classes); the equivalences that are
-   still needed are rewritten below, scoped to #config-overlay. */
-
-/* ── Shell equivalences (previously keyed off the .config-overlay class) ── */
-/* Shift the terminal left while the drawer is open so content stays visible
-   (was .app:has(.config-overlay.open) in live.css). */
-.app:has(#config-overlay:not([hidden])) .live-wrap .terminal {
-  margin-right: calc(var(--space-3) + var(--drawer-w));
-}
-
+   panel (markup no longer carries those classes). Docking is in ../chrome.css. */
 
 /* ── Bodies (flex column on top of .p-body; [hidden] must win over flex) ── */
 #config-body-simple,

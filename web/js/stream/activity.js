@@ -7,6 +7,8 @@ const { toolActivityKey, activityTimestamp, renderActivityTime, turnLifecycle, a
 // Explicit lifecycle hooks avoid observing or rescanning streaming log text.
 const sessions = new WeakMap();
 const records = new WeakMap();
+let disclosureId = 0;
+const previewLimit = 5;
 const technical = (node) => ["tool-group", "thinking-block", "subagent-block", "reasoning-phase"]
   .some((name) => node.classList?.contains(name));
 
@@ -30,13 +32,48 @@ function noteWorkTime(record) {
   if (time && (!record.lastWorkAt || time.iso > record.lastWorkAt.iso)) record.lastWorkAt = time;
 }
 
+const notableStatuses = ["err", "partial", "cancelled"];
+const notableRow = row => notableStatuses.some(status => row.classList.contains(status));
+const pendingRow = row => !row.classList.contains("ok") && !notableRow(row);
+
+function refreshPreview(record) {
+  if (record.body.hidden) return;
+  const calls = Array.from(record.content.querySelectorAll(".activity-call"));
+  let preview = null;
+  if (!record.showAll && calls.length > previewLimit) {
+    // Select useful entries without changing the order of the timeline.
+    const buckets = [[], [], [], []];
+    for (const call of calls) {
+      const row = call.querySelector(".tool-row");
+      const rank = notableRow(row) ? 0 : call.querySelector(".diff-path") ? 1
+        : record.box.dataset.state !== "settled" && pendingRow(row) ? 2 : 3;
+      if (buckets[rank].length < previewLimit) buckets[rank].push(call);
+    }
+    preview = new Set(buckets.flat().slice(0, previewLimit));
+  }
+  let hidden = 0;
+  for (const call of calls) {
+    const hide = preview && !preview.has(call) && !call.contains(document.activeElement)
+      && (call.hidden || !call.querySelector(".tool-body.expanded, .diff-block:not(.wrapped), .tool-cmd-expanded"));
+    if (call.hidden !== !!hide) call.hidden = !!hide;
+    if (hide) hidden++;
+  }
+  record.more.hidden = calls.length <= previewLimit || (!record.showAll && hidden === 0);
+  record.more.setAttribute("aria-expanded", String(record.showAll));
+  setText(record.more, t(record.showAll ? "activity.showLess" : "activity.showMore", { n: hidden }));
+}
+
+function setDisclosure(record, open) {
+  record.body.hidden = !open;
+  record.head.setAttribute("aria-expanded", String(open));
+}
+
 function refresh(record) {
-  const { box, body, label, changes, hint, arrow, count } = record;
+  const { box, body, label, changes, count } = record;
   const rows = Array.from(body.querySelectorAll(".tool-row"));
   count.hidden = rows.length === 0;
   setText(count, rows.length ? t("activity.steps", { n: rows.length }) : "");
-  const pending = rows.filter((row) => !row.classList.contains("ok") && !row.classList.contains("err")
-    && !row.classList.contains("cancelled") && !row.classList.contains("partial"));
+  const pending = rows.filter(pendingRow);
   const delegated = body.querySelector(".subagent-spinner");
   const thinking = Array.from(body.querySelectorAll(".thinking-block"))
     .some((block) => block.dataset.activityDone !== "1");
@@ -67,14 +104,51 @@ function refresh(record) {
     .map((el) => el.textContent.trim()).filter(Boolean));
   changes.hidden = paths.size === 0;
   changes.textContent = paths.size ? t("activity.files", { n: paths.size }) : "";
-  hint.textContent = t(body.hidden ? "activity.details" : "activity.hide");
-  arrow.textContent = body.hidden ? "›" : "⌄";
+  refreshPreview(record);
+}
+
+// Combine only adjacent quiet records for the same user message. Moving intact
+// nodes preserves listeners, late tool-result ownership and chronological order.
+function mergeAdjacent(record) {
+  const eligible = r => r && !r.merged && r.finished === "done" && r.box.dataset.state === "settled";
+  if (!eligible(record) || !Number.isInteger(record.turnId) || record.turnId < 0) return;
+  const merge = (left, right) => {
+    if (!eligible(left) || !eligible(right) || left.state !== right.state || left.turnId !== right.turnId) return false;
+    const active = document.activeElement;
+    const restore = right.box.contains(active) ? (active === right.head ? left.head : active === right.more ? left.more : active) : null;
+    setDisclosure(left, !left.body.hidden || !right.body.hidden);
+    left.showAll ||= right.showAll;
+    if (right.settledAt && (!left.settledAt || right.settledAt.iso > left.settledAt.iso)) left.settledAt = right.settledAt;
+    left.content.append(...right.content.children);
+    right.merged = true;
+    right.state.turn.delete(right);
+    right.box.remove();
+    // Restore focus before recomputing the preview, so it keeps a row the
+    // user was interacting with even if that row no longer makes the cut.
+    if (restore && restore !== left.more) restore.focus?.({ preventScroll: true });
+    refresh(left);
+    if (restore === left.more) (left.more.hidden ? left.head : left.more).focus?.({ preventScroll: true });
+    return true;
+  };
+  let previous = records.get(record.box.previousElementSibling);
+  while (merge(previous, record)) {
+    record = previous;
+    previous = records.get(record.box.previousElementSibling);
+  }
+  while (merge(record, records.get(record.box.nextElementSibling))) { /* drain adjacent records */ }
+}
+
+// A replay batch may settle while its predecessor is already mounted.
+// Recheck only the new adjacency once both are siblings.
+export function mergeActivityAtReplayBoundary(first) {
+  const record = records.get(first);
+  if (record && records.has(first.previousElementSibling)) mergeAdjacent(record);
 }
 
 export function refreshActivity(node) {
   const box = node?.closest?.(".execution-activity");
   const record = box && records.get(box);
-  if (record) { noteWorkTime(record); refresh(record); }
+  if (record) { noteWorkTime(record); refresh(record); mergeAdjacent(record); }
 }
 
 export function setRequestActivity(session, key) {
@@ -133,8 +207,6 @@ export function prepareActivityNode(session, node, target) {
     label.setAttribute("role", "status");
     const changes = document.createElement("span");
     changes.className = "execution-activity-changes";
-    const hint = document.createElement("span");
-    hint.className = "execution-activity-hint";
     const arrow = document.createElement("span");
     arrow.className = "execution-activity-arrow";
     arrow.setAttribute("aria-hidden", "true");
@@ -143,24 +215,40 @@ export function prepareActivityNode(session, node, target) {
     const time = document.createElement('time');
     time.className = 'execution-activity-time';
     time.hidden = true;
-    head.append(dot, label, count, changes, hint, arrow, time);
+    head.append(dot, label, count, changes, arrow, time);
     const body = document.createElement("div");
     body.className = "execution-activity-body";
+    const id = ++disclosureId;
+    body.id = `execution-activity-${id}`;
+    head.setAttribute("aria-controls", body.id);
     body.hidden = true;
+    const content = document.createElement("div");
+    content.className = "execution-activity-content";
+    content.id = `execution-calls-${id}`;
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "execution-activity-more";
+    more.hidden = true;
+    more.setAttribute("aria-controls", content.id);
+    body.append(content, more);
     box.append(head, body);
-    record = { box, head, body, label, changes, hint, arrow, count, time, state, settledAt: null, sealed: false, finished: "", waiting: state.waiting, requestLabel: state.requestLabel };
+    record = { box, head, body, content, more, showAll: false, label, changes, count, time, state, turnId: session.state?.currentTurn,
+      settledAt: null, sealed: false, finished: "", waiting: state.waiting, requestLabel: state.requestLabel };
     records.set(box, record);
     record.replyAnchor = replyAnchor;
     state.current = record;
     state.turn.add(record);
     head.addEventListener("click", () => {
-      body.hidden = !body.hidden;
-      head.setAttribute("aria-expanded", String(!body.hidden));
+      setDisclosure(record, body.hidden);
       refresh(record);
+    });
+    more.addEventListener("click", () => {
+      record.showAll = !record.showAll;
+      refreshPreview(record);
     });
     newBox = box;
   }
-  record.body.appendChild(node);
+  record.content.appendChild(node);
   noteWorkTime(record);
   refresh(record);
   if (newBox && replyAnchor) { target.insertBefore(newBox, replyAnchor); return null; }
@@ -172,6 +260,7 @@ export function activityEvent(session, name) {
   if (!state) return;
   const lifecycle = turnLifecycle(name);
   if (lifecycle?.started) {
+    if (session.toolGroup) session.toolGroup.current = null;
     state.current = null;
     state.turn.clear();
     state.waiting = false;
@@ -194,6 +283,8 @@ export function activityEvent(session, name) {
     record.requestLabel = null;
     refresh(record);
   }
+  for (const record of state.turn) mergeAdjacent(record);
+  if (session.toolGroup) session.toolGroup.current = null;
   state.current = null;
   state.waiting = false;
   state.requestLabel = null;

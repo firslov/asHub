@@ -3,11 +3,17 @@ import { StdioDriver, dataOf, type DriverClient, type McpResult } from './mcp.js
 import { DesktopRuntime } from './runtime.js';
 import { readDesktopSettings, settingsRevision, writeDesktopSettings } from './settings.js';
 export interface DesktopApp { pid: number; name: string; bundle_id: string }
-type Ticket = { owner: symbol; bundle: string; window: number; signal?: AbortSignal; resolve: (r: any) => void; reject: (e: Error) => void; cleanup: () => void };
+type DesktopTaskLease = { observation: any; signal: AbortSignal; release(): Promise<void> };
+type Ticket = { owner: symbol; bundle: string; window: number; signal: AbortSignal; task?: Task; resolve: (r: DesktopTaskLease) => void; reject: (e: unknown) => void; cleanup: () => void };
 type WindowSize = { width: number; height: number };
 type Capture = { metadata: WindowSize & { snapshot: string; scale: number }; windowSize?: WindowSize };
 type Task = { owner: symbol; bundle: string; pid: number; window: number; controller: AbortController; snapshots: Set<string>; timer: ReturnType<typeof setTimeout>; finish?: Promise<void>; capture?: Capture };
 const abortError = () => Object.assign(Error('Desktop task cancelled'), { name: 'AbortError' });
+export class MissingWindowCaptureError extends Error {
+  constructor() {
+    super('Take a screenshot with this snapshot before coordinate input');
+  }
+}
 export class StaleWindowCaptureError extends Error {
   constructor() {
     super('Window size changed or could not be verified. Take a fresh screenshot before coordinate input.');
@@ -21,13 +27,26 @@ export class DesktopService {
   private active?: Task;
   private closed = false;
   private configuration = '';
+  private configurationTransition?: Promise<void>;
   private currentConfiguration(): string {
     try { return settingsRevision(readDesktopSettings(this.file)); } catch { return 'invalid'; }
   }
-  async syncSettings(): Promise<void> {
-    const revision = this.currentConfiguration();
-    if (revision !== this.configuration) { this.configuration = revision; await this.stop(); }
+  private transitionConfiguration(revision: string): Promise<void> {
+    this.configuration = revision;
+    // Publish the shared wait before stop synchronously notifies abort listeners.
+    let stopped: Promise<void>;
+    const transition = Promise.resolve().then(() => stopped).finally(() => {
+      if (this.configurationTransition === transition) this.configurationTransition = undefined;
+    });
+    this.configurationTransition = transition;
+    stopped = this.stop();
+    return transition;
   }
+  private refreshSettings(): Promise<void> | undefined {
+    const revision = this.currentConfiguration();
+    return revision !== this.configuration ? this.transitionConfiguration(revision) : this.configurationTransition;
+  }
+  async syncSettings(): Promise<void> { await this.refreshSettings(); }
   private cancellation = new AbortController();
   get cancellationSignal(): AbortSignal { return this.cancellation.signal; }
   constructor(readonly file: string, private options: { platform?: NodeJS.Platform; factory?: () => DriverClient; taskMs?: number; queueMs?: number; capture?: typeof captureWindow } = {}) {
@@ -82,7 +101,7 @@ export class DesktopService {
         if (task) {
           task.snapshots.clear(); task.capture = undefined;
           // Queue cleanup after this RPC: awaiting it here would deadlock serial.
-          void this.finish(task.owner);
+          void this.finishTask(task).catch(() => { /* The failing RPC reports the driver error. */ });
         }
         await driver.close();
       }
@@ -109,9 +128,8 @@ export class DesktopService {
   }
   async save(config: unknown, revision: unknown): Promise<any> {
     writeDesktopSettings(this.file, config, revision);
-    this.configuration = this.currentConfiguration();
     // Revoke immediately, including tasks already queued under earlier settings.
-    await this.stop();
+    await this.transitionConfiguration(this.currentConfiguration());
     return this.status();
   }
   async apps(signal?: AbortSignal): Promise<any> {
@@ -131,14 +149,26 @@ export class DesktopService {
       return dataOf(await this.rpc('windows', { pid: app.pid }, signal));
     });
   }
-  acquire(owner: symbol, bundle: string, window: number, signal?: AbortSignal): Promise<any> {
+  async acquire(owner: symbol, bundle: string, window: number, signal?: AbortSignal): Promise<any> {
+    return (await this.acquireLease(owner, bundle, window, signal)).observation;
+  }
+  async acquireLease(owner: symbol, bundle: string, window: number, signal?: AbortSignal): Promise<DesktopTaskLease> {
+    // Refresh before admitting new work even when the settings watcher has not fired.
+    const syncing = this.refreshSettings();
+    signal = signal ? AbortSignal.any([signal, this.cancellationSignal]) : this.cancellationSignal;
+    if (syncing) await syncing;
     this.allowed(bundle);
     if (!Number.isSafeInteger(window) || window <= 0) return Promise.reject(Error('Choose a window_id from desktop_windows'));
     if (signal?.aborted || this.closed) return Promise.reject(abortError());
     if (this.active?.owner === owner || this.queue.some(t => t.owner === owner)) return Promise.reject(Error('This conversation already has a desktop task. Finish it before starting another.'));
     if (this.queue.length >= 32) return Promise.reject(Error('Desktop task queue is full'));
     return new Promise((resolve, reject) => {
-      const abort = () => { this.queue = this.queue.filter(t => t !== ticket); cleanup(); reject(abortError()); if (this.active?.owner === owner) void this.finish(owner); };
+      const abort = () => {
+        this.queue = this.queue.filter(t => t !== ticket);
+        cleanup();
+        if (ticket.task) void this.finishTask(ticket.task).then(() => reject(abortError()), reject);
+        else reject(abortError());
+      };
       const timer = setTimeout(abort, this.options.queueMs ?? 600_000); timer.unref();
       const cleanup = () => { clearTimeout(timer); signal?.removeEventListener('abort', abort); };
       const ticket: Ticket = { owner, bundle, window, signal, resolve, reject, cleanup };
@@ -150,12 +180,13 @@ export class DesktopService {
     if (this.active || this.closed) return;
     const ticket = this.queue.shift(); if (!ticket) return;
     const controller = new AbortController();
-    const timer = setTimeout(() => { void this.finish(ticket.owner); }, this.options.taskMs ?? 300_000); timer.unref();
+    const timer = setTimeout(() => { void this.finishTask(task); }, this.options.taskMs ?? 300_000); timer.unref();
     const task: Task = { owner: ticket.owner, bundle: ticket.bundle, pid: 0, window: ticket.window, controller, snapshots: new Set(), timer };
-    this.active = task;
+    this.active = ticket.task = task;
+    const signal = AbortSignal.any([ticket.signal, controller.signal]);
     void this.exclusive(async () => {
+      if (signal.aborted) throw abortError();
       this.allowed(task.bundle);
-      const signal = ticket.signal ? AbortSignal.any([ticket.signal, controller.signal]) : controller.signal;
       const state = dataOf(await this.rpc('status', {}, signal));
       if (!state.permissions?.accessibility) throw Error('Grant Accessibility permission to asHub in macOS System Settings, then retry');
       if (!state.background_input) throw Error('Background control is unavailable on this macOS version');
@@ -167,8 +198,15 @@ export class DesktopService {
       const result = dataOf(await this.rpc('observe', { pid: task.pid, window_id: task.window }, signal));
       if (signal.aborted) throw abortError();
       this.remember(task, result); return result;
-    }).then(result => { ticket.cleanup(); ticket.resolve(result); }, async error => {
-      ticket.cleanup(); await this.finish(task.owner); ticket.reject(error);
+    }).then(result => {
+      if (signal.aborted) throw abortError();
+      ticket.cleanup();
+      ticket.resolve({ observation: result, signal: controller.signal, release: () => this.finishTask(task) });
+    }).catch(async error => {
+      ticket.cleanup();
+      try { await this.finishTask(task); }
+      catch (releaseError) { ticket.reject(new AggregateError([error, releaseError], 'Desktop acquisition and release failed')); return; }
+      ticket.reject(error);
     });
   }
   private task(owner: symbol): Task {
@@ -208,7 +246,7 @@ export class DesktopService {
       args = { ...args };
       if (['click_at', 'drag', 'scroll_at'].includes(name)) {
         const capture = task.capture;
-        if (!capture || capture.metadata.snapshot !== args.snapshot) throw Error('Take a screenshot with this snapshot before coordinate input');
+        if (!capture || capture.metadata.snapshot !== args.snapshot) throw new MissingWindowCaptureError();
         const { metadata, windowSize: capturedSize } = capture;
         const point = (x: unknown, y: unknown) => {
           if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x >= metadata.width || y >= metadata.height) throw Error('Point is outside the captured image');
@@ -268,23 +306,28 @@ export class DesktopService {
     for (const ticket of this.queue.filter(t => t.owner === owner)) { ticket.cleanup(); ticket.reject(abortError()); }
     this.queue = this.queue.filter(t => t.owner !== owner);
     const task = this.active;
-    if (!task || task.owner !== owner) return Promise.resolve();
+    return task?.owner === owner ? this.finishTask(task) : Promise.resolve();
+  }
+  private finishTask(task: Task): Promise<void> {
     if (task.finish) return task.finish;
-    clearTimeout(task.timer); task.controller.abort();
+    clearTimeout(task.timer);
     task.finish = this.exclusive(async () => {
       try { if (task.pid && this.driver) dataOf(await this.driver.call('release', { pid: task.pid })); }
       catch { await this.resetDriver(); }
       finally { if (this.active === task) this.active = undefined; this.pump(); }
     });
+    // Publish the release promise before notifying synchronous abort listeners.
+    task.controller.abort();
     return task.finish;
   }
   async stop(): Promise<void> {
-    // Also cancel window discovery and approvals that have not entered the queue.
+    // Detach old work before abort listeners can synchronously submit new work.
     const previous = this.cancellation; this.cancellation = new AbortController();
-    previous.abort();
     const tickets = this.queue.splice(0);
     for (const t of tickets) { t.cleanup(); t.reject(abortError()); }
-    if (this.active) await this.finish(this.active.owner);
+    const releasing = this.active && this.finishTask(this.active);
+    previous.abort();
+    await releasing;
   }
   private async resetDriver(): Promise<void> { const driver = this.driver; this.driver = undefined; await driver?.close(); }
   async close(): Promise<void> { this.closed = true; await Promise.all([this.runtime.close(), this.stop()]); await this.exclusive(() => this.resetDriver()); }

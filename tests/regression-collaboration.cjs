@@ -40,6 +40,37 @@ test('receipts track exact turn, preserve long Unicode output, wait without poll
   assert.throws(()=>f.tasks.page(receipt.taskId,8000),/offset/);
   assert.equal(new f.CollaborationTasks(path.join(f.e.dir,'tasks')).page(receipt.taskId).state,'completed');
 });
+test('collaboration timing separates queue and execution and never infers a finish from recovery', async t => {
+  const { tasks, CollaborationTasks, e, a, b } = await setup(t);
+  const task = tasks.create(a.id, b.id, 'timing fixture', 'timing fixture');
+  const active = () => tasks.page(task.id).timing;
+  assert.equal(active().startedAt, undefined);
+  assert.equal(active().runMs, undefined);
+  e.clock(task.createdAt + 40);
+  tasks.start(task.id);
+  const started = active();
+  assert.equal(started.queueMs, 40);
+  e.clock(task.createdAt + 60);
+  tasks.start(task.id);
+  assert.equal(active().startedAt, started.startedAt, 'a duplicate start does not reset timing');
+  const recovered = new CollaborationTasks(path.join(e.dir,'tasks')).page(task.id);
+  assert.equal(recovered.state, 'interrupted');
+  assert.equal(recovered.timing.startedAt, started.startedAt);
+  assert.equal(recovered.timing.finishedAt, undefined);
+  assert.equal(recovered.timing.runMs, undefined);
+  e.clock(task.createdAt + 100);
+  tasks.finish(task.id, 'completed');
+  const ended = (await tasks.waitMany([{ id:task.id }], 0)).results[0].timing;
+  assert.equal(ended.runMs, 60);
+  assert.deepEqual(new CollaborationTasks(path.join(e.dir,'tasks')).page(task.id).timing, ended);
+  const queued = tasks.create(a.id, b.id, 'never started', 'never started');
+  tasks.finish(queued.id, 'cancelled');
+  const timing = tasks.page(queued.id).timing;
+  assert(timing.finishedAt >= timing.createdAt);
+  assert.equal(timing.runMs, undefined);
+  assert.equal(timing.queueMs, undefined);
+});
+
 test('keyed dispatch admits one exact attempt across simultaneous calls and restart', async t => {
   const f = await setup(t);
   let starts = 0, finish;
@@ -287,10 +318,14 @@ test('failed tasks retain explicit delivery without claiming success; legacy rec
  assert.equal(result.results[0].state,'failed');assert.equal(result.results[0].error,'upstream failed');
  assert.equal(result.results[0].delivery.summary,'Partial result');
  assert.equal((await f.access.task(task.id)).text,task.text);
- const file=path.join(f.e.dir,'tasks',task.id+'.json'),old=JSON.parse(fs.readFileSync(file));delete old.revision;delete old.delivery;fs.writeFileSync(file,JSON.stringify(old));
+ const file=path.join(f.e.dir,'tasks',task.id+'.json'),old=JSON.parse(fs.readFileSync(file));
+ for(const field of ['revision','delivery','startedAt','finishedAt']) delete old[field];
+ fs.writeFileSync(file,JSON.stringify(old));
  const restored=new f.CollaborationTasks(path.join(f.e.dir,'tasks'));
  const legacy=await restored.waitMany([{id:task.id}],0);
  assert.equal(legacy.results[0].delivery,null);assert.equal(legacy.results[0].revision,0);
+ assert.deepEqual(plain(legacy.results[0].timing),{createdAt:old.createdAt});
+ assert(!('receiptPersisted' in legacy.statuses[0]));
  assert.equal(restored.page(task.id).text,task.text);
  assert.equal((await restored.waitMany(legacy.cursors,0)).reason,'settled');
 });
@@ -336,9 +371,16 @@ test('terminal state change after failed persistence and restart is not hidden b
  fs.renameSync=(from,to)=>{if(to===path.join(f.e.dir,'tasks',task.id+'.json'))throw Error('disk unavailable');return rename(from,to);};
  try { f.tasks.finish(task.id,'completed'); } finally { fs.renameSync=rename; }
  const first=await f.access.waitTasks([{id:task.id}],0);assert.equal(first.results[0].state,'completed');
+ assert.equal(first.results[0].delivery.summary,'Verified result');
+ assert.equal(first.results[0].receiptPersisted,false);
+ assert.equal(first.statuses[0].receiptPersisted,false);
+ assert.equal(f.tasks.snapshot(f.a.id)[0].receiptPersisted,false);
+ assert.equal((await f.access.waitTasks(first.cursors,0)).statuses[0].receiptPersisted,false);
  const restored=new f.CollaborationTasks(path.join(f.e.dir,'tasks'));
  const next=await restored.waitMany(first.cursors,0);
  assert.equal(next.reason,'changed');assert.equal(next.results[0].state,'interrupted');
+ assert.equal(next.results[0].revision,first.results[0].revision);
+ assert(!('receiptPersisted' in next.statuses[0]));
  assert.equal(next.results[0].delivery.summary,'Verified result');
  assert.equal((await restored.waitMany(next.cursors,0)).reason,'settled');
 });
@@ -365,6 +407,30 @@ test('escaped delivery fields and long errors remain bounded without dropping th
  const max=conversationTools(f.access).find(t=>t.name==='conversation_wait').maxResultBytes;
  assert(JSON.stringify(result).length<max);
  assert.equal((await f.access.task(targets[0].id)).error.length,100000,'original error must remain accessible');
+});
+
+test('conversation_task keeps heavily escaped transcript pages readable without clipping stored errors',async t=>{
+ const f=await setup(t),task=f.tasks.create(f.a.id,f.b.id,'work','work');
+ const {conversationTools}=f.e.load('src/conversation-tools.ts');
+ const tool=conversationTools(f.access).find(t=>t.name==='conversation_task');
+ const text='\u0001'.repeat(7999)+'😀'+'\u0002'.repeat(8000);
+ const error='\u0003'.repeat(999)+'😀'+'\u0004'.repeat(100000);
+ task.text=text;f.tasks.finish(task.id,'failed',error);
+ let offset=0, output='',page;
+ do {
+  const result=await tool.execute({id:task.id,offset});
+  assert.equal(result.isError,false);
+  assert(Buffer.byteLength(result.content)<(tool.maxResultBytes??100000));
+  page=JSON.parse(result.content);
+  assert.equal(page.errorTruncated,true);
+  assert.equal(page.error,error.slice(0,999));
+  assert.equal(page.totalChars,text.length);
+  assert.equal(page.nextOffset,offset+page.text.length);
+  assert(page.nextOffset>offset);
+  output+=page.text;offset=page.nextOffset;
+ } while(page.hasMore);
+ assert.equal(output,text);
+ assert.equal((await f.access.task(task.id)).error,error);
 });
 
 test('deferred pages retain prior running cursors and detect lower revisions after multiple failed saves',async t=>{
@@ -700,6 +766,17 @@ test('a blocker wakes a coordinator waiting for another task without acknowledgi
  const pending=f.access.waitTasks([{id:other.id}],120000);await tick();
  await f.child.signal(f.id,'blocker-001','Requires decision');const result=await pending;
  assert.equal(result.reason,'attention');assert.equal(result.attention[0].taskId,f.id);assert.equal(result.cursors.length,1);assert.equal(result.cursors[0].id,other.id);assert.equal(result.results.length,0);
+});
+
+test('waiting and scoped snapshots never enumerate other coordinators’ task history', async t => {
+ const f=await notificationFixture(t), watched=f.tasks.create(f.a.id,f.b.id,'Future task','Future task');
+ for(let i=0;i<50;i++)f.tasks.create('unrelated','other','Older task','Older task');
+ const reopened=new f.CollaborationTasks(path.join(f.e.dir,'tasks'));
+ for(const store of [f.tasks,reopened])store.list=()=>assert.fail('scoped read used the global list');
+ assert.deepEqual(Array.from(reopened.snapshot(f.a.id),x=>x.id).sort(),[f.id,watched.id].sort());
+ await f.child.signal(f.id,'blocker-001','Requires decision');
+ const result=await f.access.waitTasks([{id:watched.id}],0);
+ assert.equal(result.reason,'attention');assert.equal(result.attention[0].taskId,f.id);
 });
 
 test('task event subscribers see terminal receipts without starting a model and unsubscribe cleanly', () => {

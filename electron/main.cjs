@@ -794,6 +794,7 @@ async function startServer() {
         try { await win.loadURL(url); } catch (error) { if (!win.isDestroyed()) win.destroy(); throw error; }
       },
       enableBrowserPages: browserPages.enable,
+      onConversationTurnSettled: browserPages.turnSettled,
       port: HUB_PORT,
       host: "127.0.0.1",
       webRoot,

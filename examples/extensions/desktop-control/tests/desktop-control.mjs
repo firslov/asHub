@@ -56,7 +56,42 @@ test('whole tasks queue across conversations; release happens before next observ
  const release=calls.findIndex(c=>c.name==='release');const observations=calls.map((c,i)=>c.name==='observe'?i:-1).filter(i=>i>=0);
  assert(observations[1]>release);await service.finish(b);
 });
-test('cancelled queued task never operates; closing another conversation leaves current task intact',async t=>{
+test('requests syncing edited settings wait for the same release and acquire in order',async t=>{
+ let unblockRelease, releaseStarted;
+ const blocked=new Promise(r=>{unblockRelease=r;});
+ const started=new Promise(r=>{releaseStarted=r;});
+ const {service,file,calls}=fixture(t,{async call(name){
+  if(name==='release'){releaseStarted();await blocked;}
+ }});
+ const old=await service.acquireLease(Symbol(),'com.test.App',100);
+ const oldSignal=service.cancellationSignal;
+ const oldQueued=assert.rejects(service.acquire(Symbol(),'com.test.App',100),{name:'AbortError'});
+ writeDesktopSettings(file,{enabled:true,allowedApps:['com.test.Other']},settingsRevision(readDesktopSettings(file)));
+ const order=[];
+ async function request(name,signal){
+  const syncing=service.syncSettings();
+  const settingsSignal=service.cancellationSignal;
+  await syncing;
+  const lease=await service.acquireLease(Symbol(),'com.test.Other',100,signal ? AbortSignal.any([signal,settingsSignal]) : settingsSignal);
+  order.push(name);
+  await lease.release();
+ }
+ const a=request('A');
+ const cancelled=new AbortController();
+ const skipped=assert.rejects(request('cancelled',cancelled.signal),{name:'AbortError'});
+ const b=request('B');
+ try {
+  await started;
+  assert(oldSignal.aborted);
+  assert(old.signal.aborted);
+  cancelled.abort();
+  await oldQueued;
+  await tick();
+  assert.equal(calls.filter(c=>c.name==='observe').length,1);
+ } finally {unblockRelease();await Promise.all([a,skipped,b]);}
+ assert.deepEqual(order,['A','B']);
+});
+ test('cancelled queued task never operates; closing another conversation leaves current task intact',async t=>{
  const {service,calls}=fixture(t);const a=Symbol(),b=Symbol(),c=new AbortController();
  const state=await service.acquire(a,'com.test.App',100);
  const queued=service.acquire(b,'com.test.Other',100,c.signal);const rejected=assert.rejects(queued,/cancelled/);c.abort();await rejected;await service.finish(b);
@@ -193,6 +228,61 @@ function pluginContext(service,approved=true,image=true,hostApprove){
  if(hostApprove)ctx.services={desktopControl:{registerTool,approve:async request=>{approvals++;return hostApprove(request);}}};
  activateDesktopControl(ctx,service);return {tools,events,disposers,approvals:()=>approvals};
 }
+
+test('lease release is published before abort listeners can reenter finish',async t=>{
+ const {service,calls}=fixture(t), owner=Symbol();
+ const lease=await service.acquireLease(owner,'com.test.App',100);
+ let reentrant;
+ lease.signal.addEventListener('abort',()=>{reentrant=service.finish(owner);},{once:true});
+ const releasing=lease.release();
+ assert.equal(reentrant,releasing);
+ await releasing;
+ await service.acquire(owner,'com.test.App',100);
+ await lease.release();
+ assert.equal((await service.status()).busy,true);
+ assert.equal(calls.filter(c=>c.name==='release').length,1);
+});
+
+test('an editor write revokes old approvals and queued work but spares a start before the next poll', {timeout:2000}, async t=>{
+ const {service,file,calls}=fixture(t);
+ const owner=Symbol();await service.acquire(owner,'com.test.App',100);
+ const oldQueue=assert.rejects(service.acquire(Symbol(),'com.test.Other',100),/cancelled/);
+ let entered,approveLate;
+ const ready=new Promise(r=>entered=r);
+ const startArgs={bundleId:'com.test.App',windowId:100,goal:'Test'};
+ const p=pluginContext(service,()=>{
+  if(p.approvals()>1)return {decision:{outcome:'approved'}};
+  entered();return new Promise(r=>approveLate=r);
+ });
+ const start=()=>p.tools.get('desktop_start').execute(startArgs);
+ const oldApproval=start();await ready;
+ fs.writeFileSync(file,JSON.stringify({'desktop-control':{enabled:true,allowedApps:['com.test.App']}}));
+ assert.equal((await start()).isError,false);
+ await service.syncSettings();await oldQueue;
+ assert.equal((await oldApproval).isError,true);
+ approveLate({decision:{outcome:'approved'}});
+ assert.equal((await p.tools.get('desktop_observe').execute({})).isError,false);
+ assert.equal(calls.filter(c=>c.name==='release').length,1);
+});
+
+test('missing screenshot is recoverable without replaying input; invalid coordinates still release',async t=>{
+ const {service,calls}=fixture(t), p=pluginContext(service);
+ const execute=(name,args)=>p.tools.get(`desktop_${name}`).execute(args);
+ const start=await execute('start',{bundleId:'com.test.App',windowId:100,goal:'Test'});
+ assert.equal(start.isError,false);
+ const {snapshot}=JSON.parse(start.content), input={snapshot,operation:'click_at',x:20,y:20};
+ const missing=await execute('pointer',input);
+ assert.equal(missing.isError,true);assert.match(missing.content,/Take a screenshot/);
+ assert(!calls.some(c=>c.name==='click_at'||c.name==='release'));
+ assert.equal((await execute('screenshot',{snapshot})).isError,false);
+ assert.equal((await execute('pointer',input)).isError,false);
+ assert.equal((await execute('screenshot',{snapshot})).isError,false);
+ const invalid=await execute('pointer',{...input,x:-1});
+ assert.equal(invalid.isError,true);assert.match(invalid.content,/outside/);
+ assert.equal(p.approvals(),1);
+ assert.equal(calls.filter(c=>c.name==='click_at').length,1);
+ assert.equal(calls.filter(c=>c.name==='release').length,1);
+});
 
 test('desktop consent persists across conversations and service restart, but not across apps or revocation',async t=>{
  const {service,file,calls}=fixture(t);

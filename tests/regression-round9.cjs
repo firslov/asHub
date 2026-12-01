@@ -49,7 +49,7 @@ await check('Z06 Windows fallback spawn error reports failure and closes termina
 });
 
 for(const firstReadBeforeSave of [false,true]) await check('Z02 full module reloads new session budget '+(firstReadBeforeSave?'before':'after')+' save completion',async()=>{
- const u=ui(),reads=[];let releasePut,stored=40000;const put=new Promise(r=>releasePut=r);u.doc.getElementById('subagent-panel').hidden=true;const container=u.doc.getElementById('sa-types');let html='';Object.defineProperty(container,'innerHTML',{get:()=>html,set:v=>{html=v;container.children=[]}});
+ const u=ui(),reads=[];let releasePut,stored=40000;const put=new Promise(r=>releasePut=r);u.modules['./i18n.js'].scanI18n=()=>{};u.modules['../vendor/signals-core.js'].untracked=fn=>fn();u.doc.getElementById('subagent-panel').hidden=true;const container=u.doc.getElementById('sa-types');let html='';Object.defineProperty(container,'innerHTML',{get:()=>html,set:v=>{html=v;container.children=[]}});
  u.modules['./sse.js']={setModelCache(){}};u.modules['./state.js'].agentInfo={provider:'test'};
  u.e.context.fetch=async(url,opts)=>{if(opts?.method==='PUT'){await put;stored=JSON.parse(opts.body).budgetTokens;return{ok:true}}if(!url.endsWith('/sa-types'))return{ok:true,json:async()=>({models:{}})};const snapshot=stored;return new Promise(r=>reads.push(()=>r({ok:true,json:async()=>({types:[{type:'implement',description:'test',budgetTokens:snapshot}]})})));};
  const m=u.e.load('web/js/subagent-panel.js','export const audit={commitBudgetField};');m.setSgOpen(true);reads.shift()();await tick();const card=container.children[0];m.audit.commitBudgetField(card,'budgetTokens',90000,()=>{});u.active.value={id:'bbbbbb',state:{}};

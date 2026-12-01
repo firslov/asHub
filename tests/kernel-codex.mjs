@@ -155,8 +155,16 @@ try {
   const childScope=upstreamSessions.at(-1);
   assert(childScope.startsWith(session.instanceId+':subagent:'));
   assert.equal(upstreamBodies.at(-1).prompt_cache_key,childScope);
+  const childId=/Subagent id: (\S+)/.exec(child)?.[1];
+  assert.ok(childId);
+  const originalBody=upstreamBodies.at(-1);
+  const continued=await b.core.handlers.call('subagent:resume',{id:childId,task:'Local mock follow-up'});
+  assert.match(continued,/CODEX_PROXY_OK/);
+  assert.equal(upstreamSessions.at(-1),childScope);
+  assert.equal(upstreamBodies.at(-1).prompt_cache_key,childScope);
+  assert.equal(upstreamBodies.at(-1).instructions,originalBody.instructions);
   assert.equal(usageFrames.length,foregroundUsages);
-  console.log('PASS subagent Codex routing keeps cache and foreground usage separate');
+  console.log('PASS resumed subagent keeps its Codex cache route and system prefix without mixing foreground usage');
   assert.equal(await b.complete([{role:'user',content:'Local mock completion'}]),'CODEX_PROXY_OK');
   console.log('PASS non-streaming completion travels through Codex Responses proxy');
   const catalog=await (await fetch(url+'/api/models',{headers})).json();

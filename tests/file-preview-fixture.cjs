@@ -20,7 +20,14 @@ async function fixture() {
   const u=new URL(req.url,'http://localhost');
   if(u.pathname==='/') {
    res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self'; img-src 'self' blob:; connect-src 'self'");
-   res.setHeader('Content-Type','text/html');res.end(`<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="${u.searchParams.has('remote') ? '/remote-style.css' : '/css/styles.css'}"><link rel="stylesheet" href="/css/file-preview.css"><script src="/vendor/marked.min.js"></script><script src="/vendor/dompurify.min.js"></script><script src="/js/file-preview.js"></script><script src="/js/file-preview-renderers.js"></script><button id="original">Conversation</button></html>`);return;
+   const remote = u.searchParams.has('remote');
+   const css = remote ? '/remote-preview' : '/css', js = remote ? '/remote-preview' : '/js';
+   res.setHeader('Content-Type','text/html');res.end(`<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="${remote ? '/remote-style.css' : '/css/styles.css'}"><link rel="stylesheet" href="${css}/file-preview.css"><script src="/vendor/marked.min.js"></script><script src="/vendor/dompurify.min.js"></script><script src="${js}/file-preview.js"></script><script src="${js}/file-preview-renderers.js"></script><button id="original">Conversation</button></html>`);return;
+  }
+  if (/^\/remote-preview\/file-preview(?:-renderers)?\.(?:css|js)$/.test(u.pathname)) {
+   const name = path.basename(u.pathname), css = name.endsWith('.css'), remote = path.join(root,'remote/public',name);
+   const file = fs.existsSync(remote) ? remote : path.join(root,'web',css ? 'css' : 'js',name);
+   res.setHeader('Content-Type',css ? 'text/css' : 'text/javascript');fs.createReadStream(file).pipe(res);return;
   }
   if(u.pathname==='/remote-style.css') {res.setHeader('Content-Type','text/css');res.end(fs.readFileSync(path.join(root,fs.existsSync(path.join(root,'remote/public/style.css'))?'remote/public/style.css':'web/css/styles.css')));return;}
   if(u.pathname==='/host-shortcuts.js') {
@@ -30,7 +37,12 @@ async function fixture() {
   }
   if(u.pathname==='/artifact') {
    const name=u.searchParams.get('path');hits.push([req.method,name]);
-   let bytes=Buffer.from(name==='report.md'?'# 工作成果\n\n**预览成功**\n\n<script>window.PWNED=true</script>\n\n[unsafe](javascript:alert(1))\n\n![network](https://example.invalid/track)\n\n[local](../../private.txt)\n\n[source](https://example.invalid/docs)':name==='evil.svg'?'<svg onload="window.PWNED=true"></svg>':name==='empty.txt'?'':'alpha\n中文文本\nalpha\n');
+   let bytes=Buffer.from(name==='report.md'?'# 工作成果\n\n**预览成功**\n\n<script>window.PWNED=true</script>\n\n[unsafe](javascript:alert(1))\n\n![network](https://example.invalid/track)\n\n[local](../../private.txt)\n\n[source](https://example.invalid/docs)':name==='empty.txt'?'':'alpha\n中文文本\nalpha\n');
+   if(name==='NAV.SVG') bytes=Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 946 457" onload="window.PWNED=true"><rect width="946" height="457" fill="white"/><image href="http://${req.headers.host}/artifact?path=svg-probe.png" width="10" height="10"/><text x="24" y="50">Net equity</text></svg>`);
+   if(name==='page.html') bytes=Buffer.from('<h1>HTML source</h1>');
+   if(name==='bad.svg') bytes=Buffer.from('not an SVG');
+   if(name==='empty.svg') bytes=Buffer.alloc(0);
+   if(name==='large.svg') bytes=Buffer.alloc(2*1024*1024+1);
    if(name==='preview.pdf')bytes=pdfFixture();
    if(name==='multipage.pdf')bytes=pdfFixture(612,1600,2);
    if(name==='emoji.txt')bytes=Buffer.from('😀 first 😀 second');
@@ -70,7 +82,22 @@ async function scenarios() {
  assert(dialog().getBoundingClientRect().right<=innerWidth+1,'preview fits viewport');
  await open('notes.txt');const search=dialog().querySelector('input');search.value='中文';search.dispatchEvent(new Event('input'));assert(dialog().querySelector('mark').textContent==='中文','text search');
  await open('empty.txt');assert(dialog().querySelector('pre').textContent==='','empty text');
- await open('evil.svg');assert(dialog().querySelector('pre').textContent.startsWith('<svg'),'SVG displayed as text');assert(!globalThis.PWNED,'SVG inert');
+ await open('NAV.SVG');
+ const vector=dialog().querySelector('img.artifact-preview-image');
+ assert(vector?.naturalWidth>0 && vector.src.startsWith('blob:'),'SVG chart decoded in an image element');
+ assert(!globalThis.PWNED && !dialog().querySelector('svg,iframe,object,embed,pre'),'SVG must not enter the page as markup or source');
+ const svgBody=vector.parentElement, fitted=vector.getBoundingClientRect(), css=getComputedStyle(svgBody);
+ const available=svgBody.clientWidth-parseFloat(css.paddingLeft)-parseFloat(css.paddingRight);
+ assert(Math.abs(fitted.width-available)<=1 && Math.abs(fitted.width/fitted.height-946/457)<0.1,'viewBox-only SVG fits the available width and preserves its aspect ratio');
+ press('放大');assert(vector.getBoundingClientRect().width>fitted.width,'SVG supports zoom');
+ press('适应窗口');assert(Math.abs(vector.getBoundingClientRect().width-fitted.width)<1,'SVG zoom reset fits the window');
+ for(const name of ['bad.svg','empty.svg']) {
+  await open(name);
+  assert(!dialog().querySelector('img,pre,.artifact-preview-toolbar button') && text().includes('无法预览此文件'),`${name} gets the localized preview failure without zoom controls`);
+  assert(text().includes('下载副本'),`${name} can still be downloaded`);
+ }
+ await open('large.svg');assert(!dialog().querySelector('img,pre') && text().includes('文件较大'),'large SVG is not decoded');
+ await open('page.html');assert(dialog().querySelector('pre').textContent==='<h1>HTML source</h1>' && !dialog().querySelector('h1'),'HTML remains text');
  await open('plot.png');assert(dialog().querySelector('img').naturalWidth===1,'image decoded');press('放大');assert(dialog().querySelector('img').style.maxWidth==='none','image zoom');
  await open('preview.pdf');const canvas=dialog().querySelector('canvas');assert(canvas && canvas.width>0,'PDF canvas rendered');
  const pixels=canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height).data;

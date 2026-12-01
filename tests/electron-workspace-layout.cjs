@@ -346,23 +346,30 @@ app.whenReady().then(async () => {
       }
       // Resizing the workspace via the tool rail must update the open drawer in
       // the same layout pass, without waiting for a ResizeObserver callback.
-      await resize(1340);
+      await resize(1360);
+      await until(() => js(`document.querySelector('.main').clientWidth === 1360 - 480 - 52`), 'compact rail workspace at the docking boundary');
+      await js(`document.querySelector('#config-toggle').focus()`);
+      keyboard('Enter');
+      await until(() => js(`!document.querySelector('#config-overlay').hidden`), 'Settings is open before changing rail width');
       const rail = await js(`(() => {
-        const settings = document.querySelector('#config-toggle');
         const labels = document.querySelector('#rail-labels-toggle');
         const terminal = document.querySelector('.live-wrap .terminal');
         const workspace = document.querySelector('.main');
-        const reserve = () => workspace.clientWidth - terminal.getBoundingClientRect().width;
-        settings.click();
-        const docked = reserve();
+        const measure = () => {
+          const width = workspace.clientWidth;
+          return { width, reserve: width - terminal.getBoundingClientRect().width, railWidth: labels.closest('#toolbar').offsetWidth };
+        };
+        const docked = measure();
         labels.click();
-        const overlaid = reserve();
+        const overlaid = measure();
         labels.click();
-        const redocked = reserve();
+        const redocked = measure();
         document.querySelector('#config-close').click();
         return { docked, overlaid, redocked };
       })()`);
-      assert(rail.docked >= 370 && rail.overlaid < 2 && rail.redocked >= 370, JSON.stringify(rail));
+      assert(rail.docked.railWidth === 52 && rail.docked.reserve >= 370 &&
+        rail.overlaid.railWidth === 160 && rail.overlaid.reserve < 2 &&
+        rail.redocked.railWidth === 52 && rail.redocked.reserve >= 370, JSON.stringify(rail));
       await resize(1440);
       await js(`document.querySelector('#sidebar-resize').dispatchEvent(new MouseEvent('dblclick'));`);
       assert.equal(await js(`document.querySelector('#sidebar-resize').getAttribute('aria-valuenow')`), '260');

@@ -5,9 +5,8 @@
    still needed are rewritten below, scoped to #config-overlay. */
 
 /* ── Shell equivalences (previously keyed off the .config-overlay class) ── */
-/* Shift the terminal left while the drawer is open so content stays visible
-   (was .app:has(.config-overlay.open) in live.css). */
-.app:has(#config-overlay:not([hidden])) .live-wrap .terminal {
+/* Use the shell state set alongside drawer visibility, like the other panels. */
+.app.config-open .live-wrap .terminal {
   margin-right: calc(var(--drawer-gutter) + var(--drawer-reserve));
 }
 

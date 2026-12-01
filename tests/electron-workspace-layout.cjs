@@ -359,28 +359,32 @@ app.whenReady().then(async () => {
       // the same layout pass, without waiting for a ResizeObserver callback.
       await resize(1360);
       await until(() => js(`document.querySelector('.main').clientWidth === 1360 - 480 - 52`), 'compact rail workspace at the docking boundary');
-      await js(`document.querySelector('#config-toggle').focus()`);
-      keyboard('Enter');
-      await until(() => js(`!document.querySelector('#config-overlay').hidden`), 'Settings is open before changing rail width');
-      const rail = await js(`(() => {
+      // Keyboard opening is covered above. Keep the layout-only assertion in
+      // one renderer turn so unrelated native input cannot interrupt it.
+      const rail = await js(`(async () => {
+        const { setConfigOpen } = await import('/js/config-panel.js');
+        const drawer = document.querySelector('#config-overlay');
         const labels = document.querySelector('#rail-labels-toggle');
         const terminal = document.querySelector('.live-wrap .terminal');
         const workspace = document.querySelector('.main');
         const measure = () => {
           const width = workspace.clientWidth;
-          return { width, reserve: width - terminal.getBoundingClientRect().width, railWidth: labels.closest('#toolbar').offsetWidth };
+          return { width, reserve: width - terminal.getBoundingClientRect().width,
+            railWidth: labels.closest('#toolbar').offsetWidth, hidden: drawer.hidden,
+            cssReserve: getComputedStyle(terminal).getPropertyValue('--drawer-reserve').trim() };
         };
-        const docked = measure();
-        labels.click();
-        const overlaid = measure();
-        labels.click();
-        const redocked = measure();
-        document.querySelector('#config-close').click();
-        return { docked, overlaid, redocked };
+        void setConfigOpen(true);
+        try {
+          const docked = measure();
+          labels.click();
+          const overlaid = measure();
+          labels.click();
+          return { docked, overlaid, redocked: measure() };
+        } finally { void setConfigOpen(false); }
       })()`);
-      assert(rail.docked.railWidth === 52 && rail.docked.reserve >= 370 &&
-        rail.overlaid.railWidth === 160 && rail.overlaid.reserve < 2 &&
-        rail.redocked.railWidth === 52 && rail.redocked.reserve >= 370, JSON.stringify(rail));
+      assert(!rail.docked.hidden && rail.docked.railWidth === 52 && rail.docked.reserve >= 370 &&
+        !rail.overlaid.hidden && rail.overlaid.railWidth === 160 && rail.overlaid.reserve < 2 &&
+        !rail.redocked.hidden && rail.redocked.railWidth === 52 && rail.redocked.reserve >= 370, JSON.stringify(rail));
       await resize(1440);
       await js(`document.querySelector('#sidebar-resize').dispatchEvent(new MouseEvent('dblclick'));`);
       assert.equal(await js(`document.querySelector('#sidebar-resize').getAttribute('aria-valuenow')`), '260');

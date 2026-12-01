@@ -337,10 +337,10 @@ app.whenReady().then(async () => {
           layout = await js(`(() => {
             const drawer = document.querySelector('#config-overlay');
             const terminal = document.querySelector('.live-wrap .terminal');
-            const style = getComputedStyle(terminal);
+            const style = getComputedStyle(terminal.closest('.live-wrap'));
             return { hidden: drawer.hidden, focus: document.activeElement.id,
               width: terminal.getBoundingClientRect().width, workspace: terminal.closest('.main').clientWidth,
-              reserve: style.getPropertyValue('--drawer-reserve').trim(), marginRight: style.marginRight };
+              reserve: style.getPropertyValue('--drawer-reserve').trim(), paddingRight: style.paddingRight };
           })()`);
           if (layout.hidden || layout.focus !== 'config-close') return false;
           return width < 1440 ? Math.abs(layout.width - closed) < 2

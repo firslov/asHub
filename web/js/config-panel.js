@@ -401,7 +401,7 @@ let configOpener = null;
 export const setConfigOpen = async (on) => {
   const wasOpen = !configOverlay.hidden;
   // Like other drawers, publish the layout state directly on the shell.
-  configOverlay.closest('.app')?.classList.toggle('config-open', on);
+  document.querySelector('.app')?.classList.toggle('config-open', on);
   if (on && !wasOpen) {
     const active = document.activeElement;
     configOpener = active && active !== document.body && !configOverlay.contains(active) ? active : configToggle;

@@ -877,10 +877,36 @@ app.whenReady().then(async () => {
             await unloaded;
             assert.equal(view(), guest, 'late old-window layout must not detach the replacement browser');
           }
-          const ratio = await js(
-            "document.querySelector('.browser-pane').offsetWidth/(document.querySelector('.browser-pane').getBoundingClientRect().right-document.querySelector('.main').getBoundingClientRect().left)",
-          );
-          assert(Math.abs(ratio - Number(saved)) < 0.01);
+          assert.equal(await js("localStorage.getItem('ash.browser.width-ratio')"), saved,
+            'fresh window retains the stored browser split');
+          // Attaching the guest does not mean its final bounds have arrived.
+          // The split recomputes from the workspace in ResizeObserver/rAF after
+          // a viewport change or sidebar grid transition.
+          let restored;
+          await until(async () => {
+            restored = await js(`(async () => {
+              const shell = document.querySelector('.app'), pane = document.querySelector('.browser-pane');
+              const main = document.querySelector('.main'), viewport = pane.querySelector('.browser-viewport');
+              const measure = () => {
+                const rect = viewport.getBoundingClientRect();
+                return { width: pane.offsetWidth, total: pane.getBoundingClientRect().right - main.getBoundingClientRect().left,
+                  x: rect.x, viewportWidth: rect.width, layout: pane.dataset.layout };
+              };
+              const before = measure();
+              await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+              const after = measure();
+              const animating = shell.getAnimations().some(a => a.transitionProperty === 'grid-template-columns');
+              return { ...after, settled: !animating && Object.keys(before).every(key => before[key] === after[key]) };
+            })()`);
+            const native = win.contentView.children[0]?.getBounds();
+            return restored.settled && restored.layout === 'split' && restored.total > 0 &&
+              view() === guest && native && Math.abs(native.x - restored.x) <= 1 &&
+              Math.abs(native.width - restored.viewportWidth) <= 1;
+          }, 'restored split geometry settles in the DOM and native guest').catch(error => {
+            throw Error(`${error.message}; delayedUnload=${delayedUnload}; restored=${JSON.stringify(restored)}`);
+          });
+          assert(Math.abs(restored.width / restored.total - Number(saved)) < 0.01,
+            `fresh window restores the browser split ratio; delayedUnload=${delayedUnload}; saved=${saved}; restored=${JSON.stringify(restored)}`);
         } finally {
           if (!oldWindow.isDestroyed()) oldWindow.destroy();
         }

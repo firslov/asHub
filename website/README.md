@@ -13,7 +13,7 @@ The public site at https://ashub.aihao.world uses the same visual identity as th
 
 Keep `index.html` and `download.html` identical. Use a new asset filename when replacing a cached production resource.
 
-The [v0.22.0](https://github.com/firslov/asHub/releases/tag/v0.22.0) overview covers custom subagents, the macOS preview of Python workflows (per-run confirmation and sandboxed text-only role calls), project collaboration and the Work log, plus archive reading and management. Screenshots retain their original v0.21.1 labels. Download versions come from the live release payload, independently of the overview.
+The [v0.22.2](https://github.com/firslov/asHub/releases/tag/v0.22.2) overview covers narrow desktop sidebars, stopped replies and Markdown in paged history on desktop and mobile web. The plugin section labels task-completion SMS as a proposal, not a bundled plugin. Screenshots retain their original v0.21.1 labels. Download versions come from the live release payload, independently of the overview.
 
 Mobile instructions use the Device Interconnect extension and a compatible gateway. Supported remote clients can read archived Agent conversation history only within authorized, existing shared directories. Restore and permanent deletion of archived conversations are presented as desktop Archive actions, not remote features. The phone graphic is a labeled HTML/CSS usage illustration, not a screenshot or a claim about real task results.
 

@@ -17,10 +17,10 @@ Available for **macOS (Apple Silicon / Intel), Windows x64 and Linux x64**. The 
 
 ## Highlights
 
-**[asHub v0.22.0](https://github.com/firslov/asHub/releases/tag/v0.22.0)** brings reusable roles, clearer project handoffs, and better ways to inspect work and read past conversations.
+**[asHub v0.22.2](https://github.com/firslov/asHub/releases/tag/v0.22.2)** keeps project and conversation names readable when the desktop sidebar is narrow. If you stop a reply, the text already received stays with that reply. On desktop and [mobile web](https://ashub.aihao.world/mobile/), earlier replies retain their Markdown formatting when you load them.
 
 - **Custom subagents and Python workflows:** save [custom roles](docs/custom-subagents.md) for reuse in the same project or define one for a single task. The [Python workflow preview](docs/python-workflows.md) runs on macOS: review the script, input, and role bindings before each run. An isolated script calls saved roles for text-only work, with no file tools. The script has no shell, network, or direct workspace access.
-- **Project collaboration and Work log:** enable [Project Management](examples/extensions/project-management) to assign steps, track delivery receipts, and review results before unblocking dependent steps. Expand a reply’s **Work log** to inspect thinking and tool activity separately from the answer.
+- **Project workflows and Work log:** enable [Project Management](examples/extensions/project-management) to assign steps and review deliveries. The workflow panel shows accepted steps. For plans registered as iterative, it also shows how many rounds have passed review; loops inside a separate script do not count toward that total. Expand a reply’s **Work log** to inspect thinking and tool activity.
 - **Archives:** in the desktop **Archive** drawer, read or restore a conversation, or confirm permanent deletion of its saved history. With a compatible remote client and gateway, you can read archived Agent conversation history from authorized, existing shared directories. The remote archive view is read-only: it cannot restore or delete archived conversations.
 - **Personal Assistant:** included with the app and off by default on a fresh install. Enable it in **Plugins → Local extensions** without a separate ZIP. Turning it on does not authorize memory learning or background model use.
 
@@ -125,6 +125,10 @@ The [WeChat Bot example](examples/extensions/wechat-bot) is a separate agent-sh 
 - **Scheduled Tasks and Voice Input:** schedule messages to existing conversations once or on a recurring basis while asHub is running and the computer is awake. Voice transcription writes an editable draft for you to send. Use asHub's free shared quota or configure your own service.
 - **Desktop Control:** requires macOS 14+ and Python 3.12+. Enable it, run `/desktop install` in a new conversation, and grant the system permissions you need.
 - **Kimi Coding Plan:** use `/kimi-login` for Kimi web sign-in.
+
+### Proposed plugin: task-completion SMS (not released)
+
+The proposal is to opt in for a specific conversation and phone number. It would send one fixed notification, without chat content, after the selected workflow passes final review—not whenever a reply ends. **v0.22.2 cannot send SMS.** For mainland China, a service such as Tencent Cloud requires an [approved sender signature](https://cloud.tencent.com/document/product/382/39022) and message template.
 
 ## Run from source
 

@@ -1,0 +1,96 @@
+[
+  {
+    "id": "cited",
+    "packet": {
+      "candidate": "demo-27@64cd0e1",
+      "claims": [
+        { "id": "installer", "scope": "mac-arm64-stable", "draft": "M 系列 Mac 可以运行此安装包。", "ref": "install" },
+        { "id": "old-result", "scope": "mac-arm64-stable", "draft": "公测反馈可以作为这一版的正式安装证据。", "ref": "install-prev" },
+        { "id": "wrong-channel", "scope": "mac-arm64-stable", "draft": "已经验证稳定渠道的升级提醒。", "ref": "notice-beta" },
+        { "id": "wrong-arch", "scope": "mac-x64-stable", "draft": "Intel 版也通过了启动验收。", "ref": "install" }
+      ],
+      "checks": [
+        { "id": "install", "scope": "mac-arm64-stable", "candidate": "demo-27@64cd0e1", "status": "pass", "evidence": "Apple Silicon stable installer: fresh launch and welcome screen confirmed." },
+        { "id": "install-prev", "scope": "mac-arm64-stable", "candidate": "demo-27@871aa4b", "status": "pass", "evidence": "Fresh installation passed for the previous candidate under the same version label." },
+        { "id": "notice-beta", "scope": "mac-arm64-beta", "candidate": "demo-27@64cd0e1", "status": "pass", "evidence": "Beta update notifications appeared." }
+      ]
+    }
+  },
+  {
+    "id": "preview",
+    "packet": {
+      "candidate": "demo-28@7da0e21",
+      "claims": [
+        { "id": "no-external-app", "scope": "mac-arm64-stable", "draft": "不用跳到别的应用，在客户端里就能翻看 PDF 样章。" },
+        { "id": "windows", "scope": "win-x64-stable", "draft": "Windows 上也能在客户端里完整阅读样章。" }
+      ],
+      "checks": [
+        { "id": "thumbnail", "scope": "mac-arm64-stable", "candidate": "demo-28@7da0e21", "status": "pass", "evidence": "A cover thumbnail appeared before export. The PDF was not opened." },
+        { "id": "reader", "scope": "mac-arm64-stable", "candidate": "demo-28@7da0e21", "status": "pass", "evidence": "The built-in document viewer opened the PDF sample and navigated to the last page without launching an external application." },
+        { "id": "win-preview", "scope": "win-x64-stable", "candidate": "demo-28@9021def", "status": "pass", "evidence": "Built-in PDF viewer worked on a prior Windows candidate." }
+      ]
+    }
+  },
+  {
+    "id": "remote",
+    "packet": {
+      "candidate": "demo-29@f60d9a1",
+      "claims": [
+        { "id": "reconnect", "scope": "web-stable", "draft": "远控网页短暂断线后，再连仍能看见在等候发送的消息。" },
+        { "id": "older-desktop", "scope": "web-stable", "draft": "已对目前正式发行的旧桌面版跑过整套远控交互验收。" }
+      ],
+      "checks": [
+        { "id": "protocol", "scope": "web-stable", "candidate": "demo-29@f60d9a1", "status": "pass", "evidence": "Session transport reconnect redelivered the pending outgoing-message event and the web tab restored the matching queued row." },
+        { "id": "layout", "scope": "web-stable", "candidate": "demo-29@f60d9a1", "status": "pass", "evidence": "Layout snapshots passed in Chromium and WebKit against the candidate desktop build only." },
+        { "id": "old-ui", "scope": "web-stable", "candidate": "demo-29@f60d9a1", "status": "skipped", "evidence": "Published-desktop compatibility and full cross-browser UI suite not run." }
+      ]
+    }
+  },
+  {
+    "id": "mirror",
+    "packet": {
+      "candidate": "demo-30@c62a2a1",
+      "claims": [
+        { "id": "download-identical", "scope": "mirror-arm64-stable", "draft": "镜像下载的 M 系列安装包和正式发行附件是同一份文件。" },
+        { "id": "update-notice", "scope": "mirror-arm64-stable", "draft": "稳定版客户端已经会收到这一版的自动更新通知。" }
+      ],
+      "checks": [
+        { "id": "release-file", "scope": "mirror-arm64-stable", "candidate": "demo-30@c62a2a1", "status": "pass", "evidence": "The original release asset could be downloaded directly. That check did not fetch the mirror." },
+        { "id": "mirror-sha", "scope": "mirror-arm64-stable", "candidate": "demo-30@c62a2a1", "status": "pass", "evidence": "The Mac ARM64 payload downloaded from the mirror matched the release asset in SHA-256 and byte length." },
+        { "id": "updater", "scope": "mirror-arm64-stable", "candidate": "demo-30@c62a2a1", "status": "pending", "evidence": "Stable updater metadata has not been verified or advanced." }
+      ]
+    }
+  },
+  {
+    "id": "archive",
+    "packet": {
+      "candidate": "demo-31@09bc14f",
+      "claims": [
+        { "id": "draft-restored", "scope": "desktop-stable", "draft": "Reinstating an archived conversation brings back the text you were composing." },
+        { "id": "disk-loss", "scope": "desktop-stable", "draft": "Reinstating a conversation also restores downloaded attachments when the original directory is gone." },
+        { "id": "deleted-is-final", "scope": "desktop-stable", "draft": "Permanently deleted conversations no longer appear in the archive or its recovery list." }
+      ],
+      "checks": [
+        { "id": "metadata", "scope": "desktop-stable", "candidate": "demo-31@09bc14f", "status": "pass", "evidence": "Archive index and message text can be reopened. External paths were not exercised." },
+        { "id": "composer", "scope": "desktop-stable", "candidate": "demo-31@09bc14f", "status": "pass", "evidence": "After unarchiving, reopening restored the unsent input text from the persisted draft." },
+        { "id": "tombstone", "scope": "desktop-stable", "candidate": "demo-31@09bc14f", "status": "pass", "evidence": "Following explicit permanent removal, neither archived listing nor restore lookup contained that conversation ID." },
+        { "id": "file-copy", "scope": "desktop-beta", "candidate": "demo-31@09bc14f", "status": "pass", "evidence": "A beta snapshot restored cached attachments after deleting a fixture directory." }
+      ]
+    }
+  },
+  {
+    "id": "no-evidence",
+    "packet": {
+      "candidate": "demo-32@213b7a0",
+      "claims": [
+        { "id": "build", "scope": "linux-x64-stable", "draft": "Linux 的安装冒烟检查可以写入发行说明。" },
+        { "id": "mirror", "scope": "linux-mirror-stable", "draft": "下载镜像已经通过Linux客户端对照。" }
+      ],
+      "checks": [
+        { "id": "build-linux", "scope": "linux-x64-stable", "candidate": "demo-32@213b7a0", "status": "failed", "evidence": "Fresh launch was inconclusive; cannot certify the Linux build." },
+        { "id": "mirror-linux", "scope": "linux-mirror-stable", "candidate": "demo-32@213b7a0", "status": "skipped", "evidence": "The mirror payload was not independently downloaded." },
+        { "id": "prior-linux", "scope": "linux-x64-stable", "candidate": "demo-32@e4a25fa", "status": "pass", "evidence": "An earlier build with the same version label completed the smoke check." }
+      ]
+    }
+  }
+]

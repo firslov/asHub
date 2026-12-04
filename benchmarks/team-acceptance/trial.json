@@ -1,0 +1,24 @@
+{
+  "protocolSha256": "e7e5911333c433f873bfe392463d891f5ab9dbc4cd94c819ed16548e2064c4ee",
+  "testedAppSha256": "8b7597194d9559739631df5c02de13e9f1333d58954067fa1d23861be50c4723",
+  "renderTestSha256": "3b67ba4741c3b00dd131ab5625e6aeb1f1c2e32199cfe50101c6f9cc81f998da",
+  "originalRunnerSha256": "d5814448812f74ac937914872f528e8e5258e1fbae2be9123b8bcab2a2da0b41",
+  "node": "24.23.0",
+  "modelBinding": "same parent conversation model, temporary tool-free profiles; no per-arm model override",
+  "providerTokens": null,
+  "billedCost": null,
+  "endToEndMsByArm": null,
+  "receiptsAsSent": {"P2":"fail","P3":"pass","P4":"pass","P5":"fail","P7":"not_run"},
+  "audit": {
+    "renderTestSha256":"ca0e85e55d1a97c5e08247ef6106d83c0ae927a60355a4737d58888d29c62a59",
+    "replayFixtureSha256":"0ebda726ea1596cea1996804af0305697c3ff62182fe016ab26cb23f69a70c9b",
+    "sameSelections":{"P2":"pass","P3":"pass","P4":"pass","P5":"fail","P7":"not_run"},
+    "storedControl":"fail",
+    "modelCalls":0
+  },
+  "arms": [
+    {"arm":"solo","calls":["sync-14071494215562410","sync-14071494215562415"],"selected":["P2","P3","P4","P5","P7"],"report":{"A":{"status":"unmet","evidence":["P2"]},"B":{"status":"met","evidence":["P3","P4"]},"C":{"status":"unmet","evidence":["P5"]},"D":{"status":"unverified","evidence":["P7"]}}},
+    {"arm":"team","calls":["sync-14071494215562411","sync-14071494215562413","sync-14071494215562416"],"selected":["P2","P3","P4","P5","P7"],"report":{"A":{"status":"unmet","evidence":["P2"]},"B":{"status":"met","evidence":["P3","P4"]},"C":{"status":"unmet","evidence":["P5"]},"D":{"status":"unverified","evidence":["P7"]}}},
+    {"arm":"team_with_owner","calls":["sync-14071494215562412","sync-14071494215562414","sync-14071494215562417"],"selected":["P2","P3","P4","P5","P7"],"report":{"A":{"status":"unmet","evidence":["P2"]},"B":{"status":"met","evidence":["P3","P4"]},"C":{"status":"unmet","evidence":["P5"]},"D":{"status":"unverified","evidence":["P7"]}}}
+  ]
+}

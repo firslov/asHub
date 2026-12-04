@@ -1,0 +1,39 @@
+name: 0.22.2 fixture exit diagnostic
+on:
+  push:
+    branches: [ci/0222-runner-exit-diagnosis]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - run: npm ci
+      - run: npm run build
+      - name: Observe only synthetic localhost test workers and their PTYs
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=$(mktemp -d "$RUNNER_TEMP/ashub-ci-exit.XXXXXX")
+          export HOME="$base/home" AGENT_SH_HOME="$base/agent" HISTFILE="$base/history" ASHUB_DIAG_FILE="$base/facts"
+          mkdir -p "$HOME" "$AGENT_SH_HOME"
+          touch "$ASHUB_DIAG_FILE"
+          for round in 1 2 3; do
+            rc=0
+            timeout -k 3s 63s node --require ./tests/ci-0222-exit-diagnostic.cjs --test --test-concurrency=4 \
+              tests/optional-integrations.mjs tests/provider-onboarding.mjs tests/compaction-kernel.mjs \
+              tests/regression-subagent-resume.cjs tests/regression-subagent-retry.cjs \
+              tests/openrouter-catalog-lifecycle.mjs tests/provider-request-body-refresh.mjs > "$base/tap" 2>&1 || rc=$?
+            printf 'Diagnostic round %s: exit %s\n' "$round" "$rc"
+            tail -n 7 "$base/tap"
+            tail -n 28 "$ASHUB_DIAG_FILE"
+            if [ "$rc" != 0 ]; then exit "$rc"; fi
+            : > "$ASHUB_DIAG_FILE"
+          done

@@ -1,4 +1,5 @@
 import type { ConversationAccess } from "./bridges/types.js";
+import { MAX_TASK_WAIT_MS, MODEL_WAIT_MS, type TaskWaitUntil } from './collaboration.js';
 import type { ToolDefinition } from "agent-sh";
 import { unicodeSlice } from "./unicode.js";
 
@@ -56,20 +57,21 @@ export function conversationTools(access: ConversationAccess): ToolDefinition[] 
   });
   tools.push({
     name: "conversation_wait", readOnly: true, showOutput: true, maxResultBytes: 128000,
-    description: "Wait for any of 1–16 collaboration tasks to end (up to 120 seconds). Returns only unseen terminal results with explicitly submitted delivery, never progress logs. Pass the full returned cursors as targets on the next call to avoid repeats. If hasMore is true, continue with these cursors and waitMs:0 to read deferred results. Omit a cursor to reread a result. An attention result means a task notification is waiting in the current turn; handle the incoming notification before waiting again. It does not mean the task ended. A timeout returns compact statuses only; settled means all watched results were already delivered. delivery:null means no explicit delivery was submitted; use conversation_task for the original transcript. Completion is not independent verification.",
+    description: "Wait for any of 1–16 tasks, a blocking notification, steering input, or a deadline (default 10 min, max 20 min). Do not poll on a short timer. Use until:all only when no successful individual delivery can unlock work before the whole group finishes; failures, missing deliveries, unresolved issues and urgent events still return early. No intermediate model calls while waiting. Pass all returned cursors to avoid repeats; use waitMs:0 only for a snapshot or to drain hasMore pages. attention/input is not completion; handle the event before waiting again. deadlineReached may accompany partial deliveries in all mode. delivery:null means no explicit delivery; use conversation_task for the original transcript. Completion is not verification.",
     input_schema: { type: "object", properties: {
       targets: { type: "array", minItems: 1, maxItems: 16, items: { type: "object", properties: {
         id: { type: "string", description: "Task ID from conversation_send" },
         afterRevision: { type: "integer", minimum: 0, description: "Use the cursor returned for this task" },
         afterState: { type: "string", enum: ["queued", "running", "completed", "failed", "cancelled", "interrupted"], description: "Preserve the returned state cursor across restarts" },
       }, required: ["id"], additionalProperties: false } },
-      waitMs: { type: "integer", minimum: 0, maximum: 120000, description: "Default 120000; use 0 for a snapshot" },
+      until: { type: "string", enum: ["any", "all"], description: "Default any. Select all only for a group with no useful partial-success handoff." },
+      waitMs: { type: "integer", minimum: 0, maximum: MAX_TASK_WAIT_MS, description: "Total wait deadline in ms; default 600000. 0 returns immediately." },
     }, required: ["targets"], additionalProperties: false },
     async execute(args, _onChunk, ctx) {
       try {
         ctx?.signal?.throwIfAborted();
-        const a = args as { targets: import("./collaboration.js").TaskWatch[]; waitMs?: number };
-        return { content: JSON.stringify(await access.waitTasks(a.targets, a.waitMs ?? 120000, ctx?.signal)), exitCode: 0, isError: false };
+        const a = args as { targets: import("./collaboration.js").TaskWatch[]; waitMs?: number; until?: TaskWaitUntil };
+        return { content: JSON.stringify(await access.waitTasks(a.targets, a.waitMs ?? MODEL_WAIT_MS, ctx?.signal, undefined, a.until)), exitCode: 0, isError: false };
       } catch (e) { return { content: String(e), exitCode: 1, isError: true }; }
     },
   }, {

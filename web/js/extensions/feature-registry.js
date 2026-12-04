@@ -18,6 +18,7 @@ export class FeatureRegistry {
     return { version: 1, supported: this.supported, busy: this.busy, error: this.error,
       features: [...this.features.values()].map(feature => ({ ...feature,
         ...(feature.capabilities ? { capabilities: [...feature.capabilities] } : {}),
+        ...(feature.projectResources ? { projectResources: feature.projectResources.map(r => ({ ...r })) } : {}),
         ...(feature.ui ? { ui: JSON.parse(JSON.stringify(feature.ui)) } : {}),
       })),
     };
@@ -47,6 +48,11 @@ export class FeatureRegistry {
       if (typeof feature.description === 'string') entry.description = feature.description.slice(0, 1000);
       if (Array.isArray(feature.capabilities) && feature.capabilities.length <= 64 && feature.capabilities.every(value => typeof value === 'string' && /^[a-z][a-z0-9.-]{0,79}$/.test(value))) entry.capabilities = [...feature.capabilities];
       if (typeof feature.pluginId === 'string' && feature.pluginId && feature.pluginId.length <= 200) entry.pluginId = feature.pluginId;
+      if (entry.pluginId && 'projectResources' in feature) {
+        entry.projectResources = (Array.isArray(feature.projectResources) ? feature.projectResources : [])
+          .filter(r => typeof r?.id === 'string' && /^[a-z][a-z0-9-]{0,79}$/.test(r.id) && (r.placement === undefined || r.placement === 'project-progress'))
+          .map(r => r.placement ? { id: r.id, placement: r.placement } : { id: r.id });
+      }
       if (entry.pluginId && entry.state === 'error' && typeof feature.error === 'string') entry.error = feature.error.trim().slice(0, 1000);
       if (feature.ui?.panels !== undefined) {
         try {

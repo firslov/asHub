@@ -152,47 +152,179 @@
       ? { beforeTokens, afterTokens } : null;
   }
 
-  function renderCompaction(payload = {}, locale = 'zh', existing) {
-    payload = payload && typeof payload === 'object' ? payload : {};
+  const compactionStates = new WeakMap();
+  const compactionBoundaries = new Set(['agent:query', 'agent:processing-start', 'agent:processing-started', 'agent:processing-done', 'agent:cancelled', 'agent:error', 'hub:compaction-gap']);
+  function observeCompaction(owner, name, payload) {
+    const state = compactionStates.get(owner);
+    if (!state) return;
+    if (compactionBoundaries.has(name) || (name === 'agent:response-segment' && payload?.text?.trim?.()) ||
+        (name === 'agent:response-chunk' && Array.isArray(payload?.blocks) && payload.blocks.some(b => b?.type === 'text' && b.text?.trim?.())) ||
+        (name === 'agent:response-done' && payload?.response?.trim?.())) state.last = null;
+  }
+  function resetCompactions(owner) { compactionStates.delete(owner); }
+
+  function renderCompaction(records, locale, node) {
+    const payload = records.at(-1);
     const zh = locale === 'zh', pick = (a,b) => zh ? a : b;
     const valid = n => Number.isFinite(n) && n >= 0;
     const short = n => n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(Math.round(n));
-    const node = existing || document.createElement('details');
-    const opened = node.open;
+    const opened = node.open, focused = node.contains(document.activeElement);
     node.className = 'compaction-marker';
-    node._compactionData = { ...payload };
     const summary = document.createElement('summary');summary.className = 'cm-summary';
-    const title = document.createElement('span');title.className = 'cm-title';title.textContent = pick('上下文已整理','Context compacted');
+    const title = document.createElement('span');title.className = 'cm-title';title.textContent = records.length > 1 ? pick(`本轮已整理 ${records.length} 次`,`${records.length} compactions this turn`) : pick('上下文已整理','Context compacted');
     const info = [];
-    if (Number.isSafeInteger(payload.evictedCount) && payload.evictedCount > 0) info.push(pick(`${payload.evictedCount} 条记录`,`${payload.evictedCount} records`));
+    if (Number.isSafeInteger(payload.evictedCount) && payload.evictedCount > 0) info.push(pick(`累计覆盖 ${payload.evictedCount} 条记录`,`${payload.evictedCount} records covered`));
     if (valid(payload.beforeTokens) && payload.beforeTokens > 0 && valid(payload.afterTokens)) info.push(`~${short(payload.beforeTokens)} → ~${short(payload.afterTokens)}`);
     const metrics = document.createElement('span');metrics.className = 'cm-metrics';metrics.textContent = info.join(' · ');
     summary.append(title,metrics);
     const body = document.createElement('div');body.className = 'cm-details';
-    const rows = [];
-    if (valid(payload.beforeTokens) && payload.beforeTokens > 0 && valid(payload.afterTokens)) rows.push([pick('上下文估算','Estimated context'),`${Math.round(payload.beforeTokens).toLocaleString()} → ${Math.round(payload.afterTokens).toLocaleString()} tokens`]);
-    if (payload.mode === 'semantic' || payload.mode === 'fallback') rows.push([pick('整理方式','Method'),payload.mode === 'semantic' ? pick('语义整理','Semantic summary') : pick('保底整理','Fallback summary')]);
-    if (valid(payload.elapsedMs)) rows.push([pick('整理耗时','Duration'),`${(payload.elapsedMs / 1000).toFixed(1)} s`]);
-    const dl = document.createElement('dl');
-    for (const [label,value] of rows) { const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=label;dd.textContent=value;dl.append(dt,dd); }
-    const note=document.createElement('p');note.textContent=pick('Token 为上下文估算值，不代表实际计费。','Token counts estimate context size, not billed usage.');
-    body.append(dl,note);node.replaceChildren(summary,body);node.open=opened;
-    return node;
+    for (const [i, entry] of records.entries()) {
+      const rows = [];
+      const time = activityTimestamp({ts: entry.ts});
+      if (records.length > 1 || time) rows.push([records.length > 1 ? pick(`第 ${i + 1} 次`,`Run ${i + 1}`) : pick('时间','Time'), time?.label || '—']);
+      if (records.length > 1 && Number.isSafeInteger(entry.evictedCount) && entry.evictedCount > 0)
+        rows.push([pick('累计覆盖','Records covered'), String(entry.evictedCount)]);
+      if (valid(entry.beforeTokens) && entry.beforeTokens > 0 && valid(entry.afterTokens)) rows.push([pick('上下文估算','Estimated context'),`${Math.round(entry.beforeTokens).toLocaleString()} → ${Math.round(entry.afterTokens).toLocaleString()} tokens`]);
+      if (entry.mode === 'semantic' || entry.mode === 'fallback') rows.push([pick('整理方式','Method'),entry.mode === 'semantic' ? pick('语义整理','Semantic summary') : pick('保底整理','Fallback summary')]);
+      if (valid(entry.elapsedMs)) rows.push([pick('整理耗时','Duration'),`${(entry.elapsedMs / 1000).toFixed(1)} s`]);
+      const dl = document.createElement('dl');
+      for (const [label,value] of rows) { const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=label;dd.textContent=value;dl.append(dt,dd); }
+      body.append(dl);
+    }
+    const note=document.createElement('p');note.textContent=payload.checkpointId
+      ? pick('整理只影响模型上下文，不会删除聊天记录。Token 为估算值。','Compaction changes the model context, not the saved chat. Token counts are estimates.')
+      : pick('Token 为上下文估算值，不代表实际计费。','Token counts estimate context size, not billed usage.');
+    body.append(note);node.replaceChildren(summary,body);node.open=opened;
+    if (focused) summary.focus({preventScroll:true});
   }
 
-  function mergeCompactionNotice(root, message, locale = 'zh') {
-    const stats = parseCompactionNotice(message);
-    if (!stats || !root) return false;
-    // A matching checkpoint is required. Never attach an unrelated completion
-    // to an older boundary merely because it happens to be the last one.
-    const marker = [...root.querySelectorAll('.compaction-marker')].at(-1);
-    if (!marker || marker._compactionData?.beforeTokens !== stats.beforeTokens) return false;
-    const focused = marker.contains(document.activeElement);
-    renderCompaction({ ...marker._compactionData, ...stats }, locale, marker);
-    if (focused) marker.querySelector('summary').focus();
+  function appendCompaction(owner, root, payload = {}, locale = 'zh', ts, insert = node => root.appendChild(node)) {
+    if (!root) return false;
+    const { checkpointId, evictedCount, beforeTokens, afterTokens, mode, elapsedMs } = payload ?? {};
+    const data = { checkpointId, evictedCount, beforeTokens, afterTokens, mode, elapsedMs, ts };
+    let state = compactionStates.get(owner);
+    if (!state) compactionStates.set(owner, state = { seen: new Set(), last: null });
+    // Distinct checkpoints can have identical token counts. Legacy notices
+    // without an ID are never deduplicated or grouped by matching numbers.
+    const id = typeof data.checkpointId === 'string' && data.checkpointId;
+    if (id && state.seen.has(id)) return false;
+    const previous = state.last;
+    const group = id && previous?.records.at(-1)?.checkpointId && (previous.node.isConnected || root.contains(previous.node))
+      ? previous : { node: document.createElement('details'), records: [] };
+    if (id) state.seen.add(id);
+    group.records.push(data);
+    state.last = group;
+    renderCompaction(group.records, locale, group.node);
+    if (!group.node.parentNode) insert(group.node);
     return true;
   }
 
+  function applyCompactionNotice(owner, root, message, locale = 'zh', ts, insert) {
+    const stats = parseCompactionNotice(message);
+    if (!stats || !root) return false;
+    const group = compactionStates.get(owner)?.last;
+    const last = group?.records.at(-1);
+    if (group?.records.some(record => record.matchedNotice === message)) return true;
+    if (last?.checkpointId && last.beforeTokens === stats.beforeTokens) {
+      if (!last.matchedNotice) {
+        Object.assign(last, stats, { matchedNotice: message });
+        renderCompaction(group.records, locale, group.node);
+        return true;
+      }
+    }
+    appendCompaction(owner, root, stats, locale, ts, insert);
+    return true;
+  }
+
+  async function readHistoryImage(first, read) {
+    const chunks = [];
+    let cursor = first, mime, length = 0;
+    const seen = new Set();
+    while (cursor && !seen.has(cursor) && seen.size < 64) {
+      seen.add(cursor);
+      const page = await read(cursor);
+      if (!page) return null;
+      const image = page.image;
+      if (!/^image\/(?:png|jpe?g|gif|webp)$/i.test(image?.mimeType) || (mime && mime !== image.mimeType) ||
+          typeof image?.data !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(image.data)) throw Error('Invalid history image');
+      mime = image.mimeType;
+      length += image.data.length;
+      if (length > 8 * 1024 * 1024) throw Error('History image too large');
+      chunks.push(image.data);
+      cursor = typeof page.more === 'string' ? page.more : null;
+    }
+    if (cursor || !mime) throw Error('Incomplete history image');
+    return `data:${mime};base64,${chunks.join('')}`;
+  }
+
+  function historyActivity(info, { read, change, language = 'zh', stale = () => {} }) {
+    if (typeof info?.cursor !== 'string' || !Number.isSafeInteger(info.count) || info.count < 1) return null;
+    const zh = language !== 'en';
+    const make = (tag, cls, text = '') => Object.assign(document.createElement(tag), { className: cls, textContent: text });
+    const label = (en, cn) => zh ? cn : en;
+    const root = make('details', 'history-activity');
+    const title = make('summary', 'history-activity-title', label(`Tool history · ${info.count}`, `历史处理记录 · ${info.count} 项`));
+    const list = make('div', 'history-activity-list');
+    let next = info.cursor, loaded = false;
+    const control = (parent, text, operation) => {
+      const go = make('button', 'history-activity-more', text);
+      go.type = 'button';
+      const notice = make('span', 'history-activity-status'); notice.setAttribute('role', 'status');
+      let pending = false;
+      const run = async () => {
+        if (pending || go.hidden || !go.isConnected) return;
+        pending = true;
+        go.setAttribute('aria-disabled', 'true'); notice.textContent = label('Loading…', '正在读取…');
+        try { await operation(go); notice.textContent = ''; }
+        catch (error) {
+          if (go.isConnected && error?.name !== 'AbortError') {
+            const expired = error?.stale || error?.status === 409;
+            notice.textContent = expired ? label('History position expired. Reopen the conversation.', '历史位置已失效，请重新同步对话。')
+              : label('Could not load. Try again.', '读取失败，请重试。');
+            if (expired) stale();
+          } else notice.textContent = '';
+        } finally { pending = false; go.removeAttribute('aria-disabled'); }
+      };
+      go.addEventListener('click', run); parent.append(go, notice); return run;
+    };
+    const hide = go => { if (document.activeElement === go) title.focus({ preventScroll: true }); go.hidden = true; };
+    const field = (parent, caption, value) => {
+      if (typeof value?.text !== 'string' || !value.text) return;
+      const section = make('div', 'history-activity-field');
+      const pre = make('pre', '', value.text);
+      section.append(make('div', 'history-activity-label', caption), pre); parent.append(section);
+      let cursor = value.more;
+      if (typeof cursor === 'string') control(section, label('Read more', '继续展开'), async go => {
+        const result = await read(cursor);
+        if (!result || !go.isConnected) return;
+        if (typeof result.text !== 'string' || !result.text || result.more === cursor) throw Error('Invalid tool history detail');
+        change(() => { pre.append(document.createTextNode(result.text)); cursor = result.more; if (!cursor) hide(go); });
+      });
+    };
+    root.append(title, list);
+    const load = control(root, label('Load tool records', '读取处理记录'), async go => {
+      const page = await read(next);
+      if (!page || !root.isConnected) return;
+      if (!Array.isArray(page.records) || !page.records.length || page.more === next) throw Error('Invalid tool history page');
+      change(() => {
+        const batch = document.createDocumentFragment();
+        for (const record of page.records) {
+          const item = make('div', 'history-activity-item');
+          item.append(make('div', 'history-activity-name', record.name ? toolDisplayName({ name: record.name }, language) : label('Tool', '工具')));
+          field(item, label('Arguments', '参数'), record.input);
+          field(item, label('Result', '结果'), record.output);
+          if (record.imagesOmitted) item.append(make('div', 'history-activity-label', label('Image output not shown', '此处不加载工具图片')));
+          batch.append(item);
+        }
+        list.prepend(batch); loaded = true; next = page.more;
+        go.textContent = label('Load older tool records', '读取更早的处理记录');
+        if (!next) hide(go);
+      });
+    });
+    root.addEventListener('toggle', () => { if (root.open && !loaded) void load(); });
+    return root;
+  }
+
   // A classic script on remote and a side-effect ESM import on desktop.
-  globalThis.AsHubConversationPresentation = Object.freeze({ eventVersion: 1, diagnosticState, turnLifecycle, activityState, activityTimestamp, renderActivityTime, toolActivityKey, usageMetrics, toolDisplayName, thinkingPreview, renderThinkingContent, parseCompactionNotice, renderCompaction, mergeCompactionNotice });
+  globalThis.AsHubConversationPresentation = Object.freeze({ eventVersion: 1, diagnosticState, turnLifecycle, activityState, activityTimestamp, renderActivityTime, toolActivityKey, usageMetrics, toolDisplayName, thinkingPreview, renderThinkingContent, parseCompactionNotice, observeCompaction, resetCompactions, appendCompaction, applyCompactionNotice, readHistoryImage, historyActivity });
 })();

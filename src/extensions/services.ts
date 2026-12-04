@@ -19,8 +19,14 @@ export interface ApplicationHostService {
 }
 
 export interface ApplicationCollaborationService {
+  workflowRequests?(input: { projectId: string; owner: string }): import('../services/workflow-requests.js').WorkflowRequest[];
   /** Metadata for work originating in this conversation, limited to its project. */
   snapshot(owner: string): ReturnType<CollaborationTasks['snapshot']>;
+  /** Optional, read-only lookup of a single original dispatch. Does not send or start a session. */
+  lookupDispatchReceipt?(input: {owner: string; projectId: string; requestKey: string}):
+    {state: 'accepted'; receipt: import('../bridges/types.js').DispatchReceipt} | {state: 'dispatching' | 'not_found' | 'unavailable'};
+  dispatchInlineReview?(input: { grantId: string; owner: string; projectId: string; recipientId: string;
+    requestKey: string; message: string; before(): void }): Promise<import('../bridges/types.js').DispatchReceipt | null>;
   subscribe(listener: () => void): () => void;
 }
 

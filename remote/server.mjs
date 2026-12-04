@@ -214,7 +214,7 @@ export function createGateway({ database, publicUrl, publicDir = path.join(here,
           const b = await read(req);
           // Reading the body can outlive logout, expiry, or device revocation.
           login(req); owns(l.user, id);
-          const allowed = ['composer-input', 'plugin-entries', 'plugin-resource', 'capabilities', 'project-groups', 'project-tasks', 'sessions', 'archived-sessions', 'archived-history', 'projects', 'create', 'models', 'model', 'thinking', 'set-thinking', 'session-network', 'set-session-network', 'session-delete', 'queue', 'queue-withdraw', 'queue-update', 'submit', 'request-status', 'cancel', 'permission', 'image'];
+          const allowed = ['composer-input', 'plugin-entries', 'plugin-resource', 'capabilities', 'project-groups', 'project-tasks', 'sessions', 'conversation-history', 'archived-sessions', 'archived-history', 'projects', 'create', 'models', 'model', 'thinking', 'set-thinking', 'session-network', 'set-session-network', 'session-delete', 'queue', 'queue-withdraw', 'queue-update', 'submit', 'request-status', 'cancel', 'permission', 'image'];
           if (!allowed.includes(b.op)) throw fail(403, '该操作不支持远程调用');
           rate(`device:${id}:${b.op}`, b.op === 'submit' || b.op === 'create' ? 30 : 300, 60000);
           const result = await rpc(id, b.op, b.args || {});
@@ -299,7 +299,9 @@ export function createGateway({ database, publicUrl, publicDir = path.join(here,
           }, STREAM_HEARTBEAT_MS);
           streams.set(sid, { ws, res, timer, login: l.token, user: l.user, viewer, attempt, session, deadline: now + (leased ? STREAM_LEASE_MS : LEGACY_STREAM_MS) });
           res.once('close', () => closeStream(sid));
-          try { send(ws, { type: 'subscribe', id: sid, session, history: u.searchParams.get('history') === 'recent' ? 'recent' : 'all' }); }
+          const recent = u.searchParams.get('history') === 'recent';
+          try { send(ws, { type: 'subscribe', id: sid, session, history: recent ? 'recent' : 'all',
+            ...(recent && u.searchParams.get('paged') === '1' ? { paged: true } : {}) }); }
           catch { closeStream(sid); }
           return;
         }
@@ -307,7 +309,7 @@ export function createGateway({ database, publicUrl, publicDir = path.join(here,
       }
       if (method !== 'GET') throw fail(405, 'Method not allowed');
       const name = route === '/' ? 'index.html' : route.slice(1);
-      const files = { 'archive-history.js':'text/javascript', 'composer-pcm.js':'text/javascript','composer-pcm-worklet.js':'text/javascript','composer-media.js':'text/javascript','composer-media.css':'text/css', 'plugin-resource-view.js':'text/javascript', 'math.js':'text/javascript', 'artifact-images.js':'text/javascript', 'image-resources.js':'text/javascript', 'image-resources.css':'text/css', 'file-preview.js':'text/javascript', 'file-preview-renderers.js':'text/javascript', 'file-preview.css':'text/css', 'index.html': 'text/html', 'app.js': 'text/javascript', 'approval-preview.js': 'text/javascript', 'style.css': 'text/css', 'conversation-scrollbar.css': 'text/css', 'conversation-scrollbar.js': 'text/javascript', 'sw.js': 'text/javascript', 'manifest.webmanifest': 'application/manifest+json', 'icon.svg': 'image/svg+xml', 'icon-192.png': 'image/png', 'icon-512.png': 'image/png', 'apple-touch-icon.png': 'image/png', 'marked.min.js': 'text/javascript', 'markdown-compat.js': 'text/javascript', 'conversation-presentation.js': 'text/javascript', 'dompurify.min.js': 'text/javascript' };
+      const files = { 'conversation-history.js':'text/javascript', 'archive-history.js':'text/javascript', 'composer-pcm.js':'text/javascript','composer-pcm-worklet.js':'text/javascript','composer-media.js':'text/javascript','composer-media.css':'text/css', 'plugin-resource-view.js':'text/javascript', 'math.js':'text/javascript', 'artifact-images.js':'text/javascript', 'image-resources.js':'text/javascript', 'image-resources.css':'text/css', 'file-preview.js':'text/javascript', 'file-preview-renderers.js':'text/javascript', 'file-preview.css':'text/css', 'index.html': 'text/html', 'app.js': 'text/javascript', 'approval-preview.js': 'text/javascript', 'style.css': 'text/css', 'conversation-scrollbar.css': 'text/css', 'conversation-scrollbar.js': 'text/javascript', 'sw.js': 'text/javascript', 'manifest.webmanifest': 'application/manifest+json', 'icon.svg': 'image/svg+xml', 'icon-192.png': 'image/png', 'icon-512.png': 'image/png', 'apple-touch-icon.png': 'image/png', 'marked.min.js': 'text/javascript', 'markdown-compat.js': 'text/javascript', 'conversation-presentation.js': 'text/javascript', 'dompurify.min.js': 'text/javascript' };
       if (/^katex\/(?:katex\.min\.(?:js|css)|fonts\/KaTeX_[A-Za-z0-9_-]+\.(?:woff2?|ttf))$/.test(name)) {
         const vendor = path.join(publicDir,name);
         if (!fs.existsSync(vendor) || !fs.statSync(vendor).isFile()) throw fail(404,'Not found');

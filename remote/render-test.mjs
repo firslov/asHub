@@ -182,10 +182,18 @@ test('failed send with uncertain outcome retains attachments for inspection', as
   assert.equal(r.run('images.length'),1); assert.equal(r.$('query').value,'keep draft'); assert.equal(r.run('sending'),false);
 });
 
-test('actual Hub replay after a mid-turn client connection renders one complete reply', () => {
-  const output=execFileSync(process.execPath,[fileURLToPath(new URL('./replay-fixture.cjs',import.meta.url))],{encoding:'utf8',timeout:20000});
-  const frames=JSON.parse(output.split('\n').find(s=>s.startsWith('REPLAY ')).slice(7));
-  const r=setup(); for(const data of frames) r.send(data.meta.name,data.payload);
+let midTurnOutput;
+function midTurnFrames(tag) {
+  midTurnOutput ??= execFileSync(process.execPath,[fileURLToPath(new URL('./replay-fixture.cjs',import.meta.url))],{encoding:'utf8',timeout:20000});
+  const line = midTurnOutput.split('\n').find(s=>s.startsWith(tag+' '));
+  if (!line) throw Error(`Missing ${tag} frame sequence`);
+  return JSON.parse(line.slice(tag.length+1));
+}
+for (const [name,tag] of [
+  ['actual Hub replay after a mid-turn client connection renders one complete reply','JOIN'],
+  ['reopening after that turn finishes renders the same complete stored reply','REPLAY'],
+]) test(name, () => {
+  const r=setup(); for(const data of midTurnFrames(tag)) r.send(data.meta.name,data.payload);
   assert.deepEqual(r.replies(),['First part. Final part.']);
 });
 
@@ -499,6 +507,8 @@ test('workspace links retain owner, Unicode paths and traversal for desktop vali
   const r = setup();
   for (const [url, owner, expected] of [
     ['report%20%23%20%E4%B8%AD.docx','aaaaaa',{session:'aaaaaa',path:'report # 中.docx'}],
+    ['index.html','aaaaaa',{session:'aaaaaa',path:'index.html'}],
+    ['./index.html','aaaaaa',{session:'aaaaaa',path:'./index.html'}],
     ['http://127.0.0.1:7878/bbbbbb/results/report.zip','aaaaaa',{session:'bbbbbb',path:'results/report.zip'}],
     ['http://localhost:7878/aaaaaa/artifacts?path=LICENSE','bbbbbb',{session:'aaaaaa',path:'LICENSE'}],
     ['../private/secret','aaaaaa',{session:'aaaaaa',path:'../private/secret'}]
@@ -854,6 +864,14 @@ test('failed artifact checks leave the conversation and a close action available
   assert.match(r.$('modal-body').children[1].textContent,/文件无法下载/);
   assert.equal(r.$('modal-body').children[2].children.length,0);
   await r.$('modal-body').children[3].onclick();assert.equal(r.$('modal').open,false);
+});
+test('an interrupted artifact transfer explains how to recover without offering a save action',async()=>{
+ for(const phase of ['HEAD','GET']) {
+  const r=setup({pwa:true});r.run("device='desktop'");r.context.File=File;r.context.navigator.canShare=()=>true;r.context.navigator.share=async()=>{};
+  r.fetch(async(_url,options)=>{if((options.method||'GET')===phase)throw new TypeError('Load failed');return new Response(null,{headers:{'content-disposition':'attachment;','content-length':'3'}});});
+  await r.run("showArtifactDownload(new URL('https://example.test/file'),'report.html','desktop')");
+  assert.match(r.$('modal-body').children[1].textContent,/连接.*重试/);assert.equal(r.$('modal-body').children[2].children.length,0);
+ }
 });
 test('PWA zoom prevention preserves scrolling and ordinary browser gestures',()=>{
   for(const pwa of [false,true]){
@@ -2248,13 +2266,20 @@ test('desktop checkpoint metadata and completion render one compact boundary rem
   const output=execFileSync(process.execPath,[fileURLToPath(new URL('./render-compaction-fixture.cjs',import.meta.url))],{encoding:'utf8',timeout:20000});
   const {frames,summary}=JSON.parse(output.split('\n').find(l=>l.startsWith('COMPACTION ')).slice(11));
   const r=setup();
-  for(const f of frames){const wire=mobileReplayFrame('data: '+JSON.stringify(f)+'\n\n');r.context.input=JSON.parse(wire.match(/^data: (.+)$/m)[1]);r.run('frame(input)');}
   const records=()=>r.$('messages').children.filter(n=>n.classList.contains('compaction-marker'));
+  const visible=n=>n.textContent+n.children.map(visible).join('');
+  for(const f of frames){
+    const wire=mobileReplayFrame('data: '+JSON.stringify(f)+'\n\n');r.context.input=JSON.parse(wire.match(/^data: (.+)$/m)[1]);r.run('frame(input)');
+    if(f.meta.name!=='hub:compaction-marker')continue;
+    const record=records()[0];
+    assert.equal(record.children[0].children[1].textContent,'累计覆盖 8 条记录 · ~10.0k → ~4.0k');
+    record.open=true;
+    for(let i=0;i<2;i++) r.send('ui:info',{message:'(compacted: ~10,000 → ~3,999 tokens)'});
+    assert.equal(records().length,1);assert.equal(record.open,true);
+    assert.match(visible(record),new RegExp((3999).toLocaleString()+' tokens'));
+  }
   assert.equal(records().length,1);const record=records()[0];
-  assert.equal(record.children[0].children[1].textContent,'8 条记录 · ~10.0k → ~4.0k');
-  assert.deepEqual(r.replies(),['Answer 4','Answer 5']);const visible=n=>n.textContent+n.children.map(visible).join('');assert(!visible(record).includes(summary),'internal summary stays out of the presentation');assert.equal(record.innerHTML,'');
-  record.open=true;r.send('ui:info',{message:'(compacted: ~10,000 → ~3,999 tokens)'});
-  assert.equal(records().length,1);assert.equal(record.open,true);assert.equal(record._compactionData.afterTokens,3999);
+  assert.deepEqual(r.replies(),['Answer 4','Answer 5']);assert(!visible(record).includes(summary),'internal summary stays out of the presentation');assert.equal(record.innerHTML,'');
   r.send('ui:info',{message:'(compacted: ~20,000 → ~5,000 tokens)'});assert.equal(records().length,2,'unrelated compaction must remain visible');
   r.send('hub:branch-switched');assert(!r.$('messages').children.includes(record));
 });

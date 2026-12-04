@@ -37,7 +37,7 @@ export function supplementTask(session: Session, store: CollaborationTasks, id: 
     if (!store.isActive(id) || !session.bridge.steer) throw new Error("Task is not active or current-turn steering is unsupported");
     const queueId = randomUUID();
     store.prepareSupplement(id, { requestKey, message, text, queueId, mode: "steer", state: "pending" });
-    const item = { id: queueId, query: text, delivery: "steer" as const };
+    const item = { id: queueId, query: text, delivery: "steer" as const, queuedAt: Date.now() };
     (session.queuedItems ??= new Map()).set(queueId, item); (session.queuedQueries ??= []).push(text);
     let accepted;
     try { accepted = session.bridge.steer(text, queueId); }

@@ -398,22 +398,51 @@ test('project activity hints exclude unshared owners and extra plugin metadata',
 test('plugin resources preserve exactly-once receipts, isolate shared owners and keep private views out of the journal',async t=>{
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ashub-remote-resource-'));const c=new RemoteConnector({dataDir:dir});c.config={deviceId:'desk',deviceToken:'test',username:'u',deviceName:'Desk',roots:[dir]};
  t.after(()=>{c.close();fs.rmSync(dir,{recursive:true,force:true});});
- let shared=true,release,delay=false,calls=0;
+ let shared=true,release,delay=false,calls=0,sessionReads=0,catalogReads=0;
  c.sessions=async()=>shared?[{instanceId:'abcdef'}]:[];
- c.session=async id=>{if(!shared||id!=='abcdef')throw Error('not shared');return {instanceId:id};};
+ c.session=async id=>{sessionReads++;if(!shared||id!=='abcdef')throw Error('not shared');return {instanceId:id};};
  c.local=async(route)=>{
   if(route==='/api/plugin-conversations')return [{pluginId:'0123456789abcdef01234567',key:'assistant',resource:'assistant',label:'助手',sessionId:'abcdef'},{pluginId:'other',key:'assistant',resource:'assistant',label:'私有',sessionId:'bbbbbb'}];
-  if(route==='/api/plugin-resource-catalog')return [{pluginId:'0123456789abcdef01234567',resourceId:'assistant',sessionId:'abcdef'}];
+  if(route==='/api/plugin-resource-catalog'){catalogReads++;return [{pluginId:'0123456789abcdef01234567',resourceId:'assistant',sessionId:'abcdef'}];}
   assert.equal(route,'/api/plugin-resources/0123456789abcdef01234567/assistant?remoteSession=abcdef');calls++;
   if(delay)return new Promise(r=>release=r);return {view:{actions:[],rows:[{title:'private memory'}]}};
  };
  assert.equal((await c.execute('plugin-entries',{})).length,1);
  const args={session:'abcdef',pluginId:'0123456789abcdef01234567',resourceId:'assistant'};
+ sessionReads=catalogReads=0;
  assert.equal((await c.execute('plugin-resource',args)).view.rows[0].title,'private memory');
+ assert.deepEqual([sessionReads,catalogReads],[2,2],'one check before the read and one after it');
  const action={...args,body:{action:'detail',values:{}},requestId:'resource-request-0001'};
  const write=await c.execute('plugin-resource',action);await waitFor(()=>write.state==='done');const before=calls;await c.execute('plugin-resource',action);assert.equal(calls,before);
  assert(!JSON.stringify(c.entries).includes('private memory'));assert.equal((await c.execute('plugin-resource',{...args,receipt:write.result.resourceReceipt})).view.rows[0].title,'private memory');
  await assert.rejects(c.execute('plugin-resource',{...args,pluginId:'other'}));await assert.rejects(c.execute('plugin-resource',{...args,resourceId:'../settings'}));
  delay=true;const pending=c.execute('plugin-resource',args);await waitFor(()=>release);shared=false;release({view:{rows:[{title:'secret'}],actions:[]}});await assert.rejects(pending,/not shared/);
  await assert.rejects(c.execute('plugin-resource',{...args,receipt:write.result.resourceReceipt}),/not shared/);
+});
+
+test('progress navigation pins a shared project across a read and its later page receipt', async t => {
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ashub-progress-page-')), c=new RemoteConnector({dataDir:dir});
+ t.after(()=>{c.close();fs.rmSync(dir,{recursive:true,force:true});});
+ c.config={deviceId:'desk',deviceToken:'test',roots:[dir]};
+ const args={session:'abcdef',pluginId:'fixture',resourceId:'board'};
+ let group='alpha', legacySession=false, hold;
+ c.sessions=async()=>[{instanceId:args.session,...(legacySession?{}:{projectId:group})}];
+ c.local=async route=>{
+  if(route==='/api/plugin-resource-catalog')return [{pluginId:args.pluginId,resourceId:args.resourceId,sessionId:args.session,placement:{kind:'project-progress',projectId:group}}];
+  if(route==='/api/projects')return [{id:group,sessionIds:[args.session]}];
+  assert.equal(route,'/api/plugin-resources/fixture/board?remoteSession=abcdef');
+  const value={view:{note:group}}; if(hold){hold.enter.resolve();await hold.resume.promise;} return value;
+ };
+ const page=await c.execute('plugin-resource',{...args,projectId:'alpha',body:{action:'browse',values:{page:'1'}},requestId:'browse-request-0001'});
+ await waitFor(()=>page.state!=='pending');assert.equal(page.state,'done');
+ const receipt=page.result.resourceReceipt;
+ assert.equal((await c.execute('plugin-resource',{...args,projectId:'alpha',receipt})).view.note,'alpha');
+ hold={enter:Promise.withResolvers(),resume:Promise.withResolvers()};
+ const reading=c.execute('plugin-resource',{...args,projectId:'alpha'});await hold.enter.promise;
+ group='beta';hold.resume.resolve();
+ await assert.rejects(reading,'do not finish the old project’s page after the session moves');
+ hold=null;await assert.rejects(c.execute('plugin-resource',{...args,projectId:'alpha'}));
+ await assert.rejects(c.execute('plugin-resource',{...args,projectId:'beta',receipt}),'same resource id does not make an old page current');
+ assert.equal((await c.execute('plugin-resource',{...args,projectId:'beta'})).view.note,'beta');
+ legacySession=true;assert.equal((await c.execute('plugin-resource',{...args,projectId:'beta'})).view.note,'beta');
 });

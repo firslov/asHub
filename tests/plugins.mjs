@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { installProjectFixture } from './project-package-fixture.cjs';
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ashub-plugins-'));
 process.env.AGENT_SH_HOME = home;
 for (const key of Object.keys(process.env)) if (/(API_KEY|AUTH_TOKEN|ACCESS_TOKEN)$/.test(key)) delete process.env[key];
@@ -22,11 +23,20 @@ const makeContext = async () => {
   return { core, ctx, defineOwned };
 };
 let sequence = 0;
-function fixture(code = 'export default () => {};', filename = 'sample.mjs') {
+function settingsFixture() {
   const root = path.join(home, String(++sequence)); fs.mkdirSync(path.join(root, 'extensions'), { recursive: true });
   const file = path.join(root, 'settings.json'); fs.writeFileSync(file, '{}');
+  return { file, root };
+}
+function fixture(code = 'export default () => {};', filename = 'sample.mjs') {
+  const {file, root} = settingsFixture();
   const entry = path.join(root, 'extensions', filename); fs.writeFileSync(entry, code);
   return { file, entry, root };
+}
+function projectFixture() {
+  const f = settingsFixture();
+  installProjectFixture(path.join(f.root, 'extensions', 'project-management'));
+  return f;
 }
 test.after(() => { for (const c of cores) c.kill(); fs.rmSync(home, { recursive: true, force: true }); });
 test('catalog never executes a plugin; toggle preserves unrelated settings', () => {
@@ -78,8 +88,7 @@ test('included apps are opt-in, retain settings, and give precedence to a manual
     assert(ctx.agent.getTools().some(t=>t.name==='project_management_create_members'));
   } finally { runtime.close(); }
   const manual=path.join(f.root,'extensions','original-folder');
-  fs.mkdirSync(manual);
-  for(const file of ['package.json','ashub-plugin.json','index.mjs','work.mjs','continuation.mjs']) fs.copyFileSync(path.join(project.packageRoot,file),path.join(manual,file));
+  installProjectFixture(manual, project.packageRoot);
   const copies=()=>catalog().filter(p=>p.manifest?.id==='ashub-project-management');
   assert.equal(copies().length,1);
   const [original]=copies();assert(!original.bundled && original.includedApp && original.id!==project.id);
@@ -102,8 +111,7 @@ test('broken manual app never falls back to an enabled bundled app', () => {
   const included=pluginCatalog(f.file).find(p=>p.manifest?.id===id);
   setPluginEnabled(f.file,included.id,true);
   const local=path.join(f.root,'extensions',id);
-  fs.mkdirSync(local);
-  for(const name of ['package.json','ashub-plugin.json','index.mjs','work.mjs','continuation.mjs']) fs.copyFileSync(path.join(included.packageRoot,name),path.join(local,name));
+  installProjectFixture(local, included.packageRoot);
   const original=pluginCatalog(f.file).find(p=>p.manifest?.id===id);
   setPluginEnabled(f.file,original.id,false);
   for(const broken of ['ashub-plugin.json','package.json']) {
@@ -122,8 +130,7 @@ test('conflicting manual package and manifest names cannot activate either bundl
   for(const p of originals)setPluginEnabled(f.file,p.id,true);
   const source=originals.find(p=>p.manifest.id===project);
   const dir=path.join(f.root,'extensions','custom-team');
-  fs.mkdirSync(dir);
-  for(const name of ['package.json','ashub-plugin.json','index.mjs','work.mjs','continuation.mjs'])fs.copyFileSync(path.join(source.packageRoot,name),path.join(dir,name));
+  installProjectFixture(dir, source.packageRoot);
   const manual=()=>pluginCatalog(f.file).find(p=>p.packageRoot===dir);
   const originalId=manual().id;
   setPluginEnabled(f.file,originalId,false);
@@ -726,7 +733,7 @@ test('Codex configuration rejects known field type errors before writing, includ
 });
 
 test('project management plugin uses host services, propagates cancellation and unloads cleanly', async () => {
-  const f = fixture(fs.readFileSync(new URL('../examples/extensions/project-management/index.mjs', import.meta.url), 'utf8'), 'project-management.mjs');
+  const f = projectFixture();
   const { core, ctx } = await makeContext(), runtime = new PluginRuntime(f.file), requests = [];
   core.handlers.define('ashub:catalog', () => ({ version: 1, operations: ['conversation.update','conversation.detach','conversation.archive','conversation.delete'], currentId: 'coordinator', projects: [], models: [] }));
   core.handlers.define('ashub:execute', p => { requests.push(p); return { status: 'completed', results: [] }; });
@@ -763,7 +770,7 @@ test('project management plugin uses host services, propagates cancellation and 
 
 
 for (const supported of [false, true]) test(`project delivery conventions are capability-gated and unload cleanly (${supported})`, async () => {
-  const f = fixture(fs.readFileSync(new URL('../examples/extensions/project-management/index.mjs', import.meta.url), 'utf8'), 'project-management.mjs');
+  const f = projectFixture();
   const { core, ctx } = await makeContext(), runtime = new PluginRuntime(f.file);
   core.handlers.define('ashub:catalog', () => ({ currentId: 'fixture', operations: [] }));
   core.handlers.define('ashub:execute', () => { throw Error('No mutation expected during activation'); });
@@ -785,7 +792,7 @@ for (const supported of [false, true]) test(`project delivery conventions are ca
 });
 
 for (const supported of [false,true]) test(`project supplements use only the public host handler and cleanly unload (${supported})`,async()=>{
- const f=fixture(fs.readFileSync(new URL('../examples/extensions/project-management/index.mjs',import.meta.url),'utf8'),'project-management.mjs');
+ const f=projectFixture();
  const {core,ctx}=await makeContext(),runtime=new PluginRuntime(f.file),calls=[];
  core.handlers.define('ashub:catalog',()=>({currentId:'coordinator'}));
  core.handlers.define('ashub:execute',()=>{throw Error('No CRUD during messaging');});
@@ -834,7 +841,7 @@ test('image resource service is absent without the manifest capability declarati
 });
 
 test('project blockers use the generic notification handler, retain cancellation and unregister cleanly',async()=>{
- const f=fixture(fs.readFileSync(new URL('../examples/extensions/project-management/index.mjs',import.meta.url),'utf8'),'project-management.mjs');
+ const f=projectFixture();
  const {core,ctx}=await makeContext(),runtime=new PluginRuntime(f.file),calls=[];
  core.handlers.define('ashub:catalog',()=>({}));core.handlers.define('ashub:execute',()=>({}));
  core.handlers.define('ashub:collaboration:signal',p=>{calls.push(p);return {taskId:p.id,requestKey:p.requestKey,state:'pending',mode:'steer'}});

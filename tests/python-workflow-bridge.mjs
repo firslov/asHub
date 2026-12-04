@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -23,7 +24,7 @@ test('macOS AshBridge runs an approved project script with a fresh text-only sav
 
   const output = '计数：三\nLocal fixture only.';
   const requests = [];
-  let onLocalRequest;
+  let onLocalRequest, metricReply;
   const batchGate = Promise.withResolvers();
   const seenBatch = new Set();
   const server = http.createServer(async (request, response) => {
@@ -44,10 +45,16 @@ test('macOS AshBridge runs an approved project script with a fresh text-only sav
           return;
         }
       }
+      const text = metricReply ? metricReply(body) : output;
+      if (text === null) {
+        response.writeHead(401, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({ error: { message: 'Synthetic first-tier provider failure' } }));
+        return;
+      }
       const chunk = (delta, finish_reason) => `data: ${JSON.stringify({ id: 'python-fixture', object: 'chat.completion.chunk',
         created: 1, model: body.model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
       response.writeHead(200, { 'Content-Type': 'text/event-stream' });
-      response.end(chunk({ content: output }, null) + chunk({}, 'stop') + 'data: [DONE]\n\n');
+      response.end(chunk({ content: text }, null) + chunk({}, 'stop') + 'data: [DONE]\n\n');
     } catch { response.writeHead(400).end(); }
   });
   server.listen(0, '127.0.0.1');
@@ -61,7 +68,7 @@ test('macOS AshBridge runs an approved project script with a fresh text-only sav
   };
   t.after(() => { globalThis.fetch = fetchOriginal; });
   fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ defaultProvider: 'fixture', startupBanner: false,
-    providers: { fixture: { apiKey: 'fixture-secret', baseURL: `${origin}/v1`, defaultModel: 'fixture-main', models: ['fixture-main', 'fixture-reader'] } } }));
+    providers: { fixture: { apiKey: 'fixture-secret', baseURL: `${origin}/v1`, defaultModel: 'fixture-main', models: ['fixture-main', 'fixture-reader', 'fixture-escalation'] } } }));
 
   const { AshBridge } = await import('../dist/bridges/ash.js');
   const role = { id: '00000000-0000-4000-8000-000000000001', name: '计数审阅员', systemPrompt: 'PRIVATE_SAVED_PROFILE',
@@ -295,4 +302,181 @@ test('macOS AshBridge runs an approved project script with a fresh text-only sav
   assert.equal(requests.length, 9);
   assert.equal(receipts.length, receiptCount);
   assert.equal((await invoke('status', { work: 'dispatched-stale-scope', step: 'draft' })).data.step.state, 'local_unconfirmed');
+  localScopeCheck = undefined;
+
+  await t.test('bundled metric workflow uses only explicitly approved models and verified citations', async () => {
+    // No saved role or project script is needed for the new mode.
+    live.profiles = [];
+    const cite = { value: '12.50', unit: 'kg', quote: '合计：12.50 kg' };
+    const input = { preset: 'metric-citations-v1', models: { first: 'fixture-reader', escalation: 'fixture-escalation' },
+      instructions: 'SYNTHETIC_METRIC_GUIDANCE', items: [{ id: 'total', metric: '合计', source: `仅用于测试\n${cite.quote}` }] };
+    const run = async (proposal = input, signal = AbortSignal.timeout(7000)) => {
+      const at = requests.length;
+      const result = JSON.parse((await tool.execute(proposal, undefined, { signal })).content);
+      const made = requests.slice(at);
+      for (const request of made) {
+        assert.deepEqual(request.tools ?? [], []);
+        assert.doesNotMatch(JSON.stringify(request.messages), /PRIVATE_SAVED_PROFILE/);
+      }
+      return { result, models: made.map(r => r.model), requests: made };
+    };
+    const before = approvals.length;
+    const startsBefore = starts.length;
+    const mixed = await run({ ...input, ...args });
+    assert.equal(mixed.result.state, 'failed');
+    assert.deepEqual(mixed.models, []);
+    const unknown = await run({ ...input, models: { first: 'fixture-reader', escalation: 'not-listed' } });
+    assert.equal(unknown.result.state, 'failed');
+    assert.deepEqual(unknown.models, []);
+    assert.equal(approvals.length, before);
+    decision = 'denied';
+    const denied = await run();
+    assert.equal(denied.result.state, 'denied');
+    assert.deepEqual(denied.models, []);
+    decision = 'approved';
+
+    metricReply = () => JSON.stringify(cite);
+    const first = await run();
+    assert.equal(first.result.state, 'completed', JSON.stringify(first.result));
+    assert.equal(first.result.result.outcome, 'verified');
+    assert.deepEqual(first.result.result.items[0].answer, cite);
+    assert.equal(first.result.result.items[0].attempts, 1);
+    assert.deepEqual(first.models, ['fixture-reader']);
+    assert.equal(first.result.usage.requests, 1);
+    assert.match(JSON.stringify(first.requests[0].messages), /SYNTHETIC_METRIC_GUIDANCE/);
+    assert.match(JSON.stringify(approvals.at(-1)), /metric-citations-v1/);
+    assert.match(JSON.stringify(approvals.at(-1)), /fixture-escalation/);
+    assert.match(JSON.stringify(approvals.at(-1)), /SYNTHETIC_METRIC_GUIDANCE/);
+
+    metricReply = request => JSON.stringify(request.model === 'fixture-reader' ? { ...cite, unit: 'g' } : cite);
+    const escalated = await run();
+    assert.equal(escalated.result.result.outcome, 'verified');
+    assert.equal(escalated.result.result.items[0].attempts, 2);
+    assert.deepEqual(escalated.models, ['fixture-reader', 'fixture-escalation']);
+    assert.equal(escalated.result.usage.requests, 2);
+    assert.equal(approvals.length, before + 3); // one prompt per run, not per tier
+
+    let lastTier = 0;
+    metricReply = request => {
+      if (request.model === 'fixture-reader') return JSON.stringify({ ...cite, unit: 'g' });
+      return ++lastTier === 4 ? null : JSON.stringify(cite);
+    };
+    const atLimit = await run({ ...input, items: Array.from({ length: 4 }, (_, i) => ({ ...input.items[0], id: `item-${i}` })) });
+    assert.equal(atLimit.result.state, 'completed', JSON.stringify(atLimit.result));
+    assert.equal(atLimit.result.result.outcome, 'partial');
+    assert.deepEqual(atLimit.result.result.items.map(item => [item.status, item.attempts]),
+      [['verified', 2], ['verified', 2], ['verified', 2], ['child_failed', 2]]);
+    assert.deepEqual(atLimit.models, Array.from({ length: 4 }, () => ['fixture-reader', 'fixture-escalation']).flat());
+    assert.equal(atLimit.result.usage.requests, 8);
+    assert.match(JSON.stringify(approvals.at(-1)), /8 model requests/);
+
+    const missing = await run({ ...input, items: [{ id: 'missing', metric: '缺失项', source: cite.quote }] });
+    assert.equal(missing.result.result.outcome, 'unverified');
+    assert.equal(missing.result.result.items[0].attempts, 0);
+    assert.deepEqual(missing.models, []);
+
+    // A requested metric without an excerpt is still present in the result.
+    metricReply = () => JSON.stringify(cite);
+    const partial = await run({ ...input, items: [...input.items, { id: 'net', metric: '净重', source: '' }] });
+    assert.equal(partial.result.result.outcome, 'partial');
+    assert.deepEqual(partial.result.result.items, [
+      { id: 'total', status: 'verified', attempts: 1, answer: cite },
+      { id: 'net', status: 'missing_evidence', attempts: 0 },
+    ]);
+    assert.deepEqual(partial.models, ['fixture-reader']);
+    assert.equal(partial.result.usage.requests, 1);
+    assert.doesNotMatch(JSON.stringify(partial.requests[0].messages), /净重/);
+
+    metricReply = () => null;
+    const unavailable = await run();
+    assert.notEqual(unavailable.result.result?.outcome, 'verified');
+    assert.deepEqual(unavailable.models, ['fixture-reader']);
+    assert.doesNotMatch(JSON.stringify(unavailable.result), /Synthetic first-tier provider failure/);
+
+    metricReply = () => JSON.stringify({ ...cite, value: '13' });
+    onLocalRequest = () => { localScopeCheck = () => { throw Error('Fixture project scope changed'); }; };
+    try {
+      const stale = await run();
+      assert.equal(stale.result.state, 'failed');
+      assert.equal(stale.result.execution, 'unknown');
+      assert.deepEqual(stale.models, ['fixture-reader']);
+    } finally { onLocalRequest = undefined; localScopeCheck = undefined; }
+
+    const cancel = new AbortController();
+    onLocalRequest = () => cancel.abort();
+    try {
+      const stopped = await run(input, cancel.signal);
+      assert.equal(stopped.result.state, 'cancelled');
+      assert.deepEqual(stopped.models, ['fixture-reader']);
+      assert.equal(stopped.result.execution, 'unknown');
+    } finally { onLocalRequest = undefined; }
+    assert.deepEqual(live.profiles, []);
+    for (const start of starts.slice(startsBefore)) {
+      assert.match(await bridge.core.handlers.call('subagent:resume', { id: start.subagentId, task: 'Continue' }), /no completed subagent/);
+    }
+  });
+
+  await t.test('pinned project computation and scoped judgment use zero then one loopback model call; completion does not accept either step', async () => {
+    metricReply = undefined;
+    const at = requests.length, work = 'pinned-handoff', goal = 'Synthetic: do not interpret a corrected field as a proven gain.';
+    const fileText = JSON.stringify({ names:['MA20','MA60'], sample:[2,3,4], notes:'RAW_FIXTURE_ONLY'.repeat(230) });
+    const pin = { path:'evidence.json', sha256:createHash('sha256').update(fileText).digest('hex') };
+    fs.writeFileSync(path.join(cwd,pin.path),fileText);
+    fs.writeFileSync(path.join(cwd,'count.py'), 'import json\ndef main(i,p):\n    v=json.loads(p)\n    return {"schemaMatch":v["names"][1]=="MA60", "sum":sum(v["sample"])}\n');
+    bridge.core.handlers.call('conversation:replace-messages', [{role:'user',content:'UNRELATED_PARENT_HISTORY'.repeat(1200)}]);
+    const criteria = 'Distinguish field match from strategy performance';
+    const plan = await invoke('plan',{work,goal,steps:[
+      { id:'sum', output:'Bounded aggregate', executor:{kind:'python',script:'count.py',roles:[],packet:pin}, criteria:'Independent reference sum is 9' },
+      { id:'opinion', output:'Interpretation only', executor:{kind:'subagent',context:'step',task:'Use only the explicitly supplied synthetic MA60 mapping. Missing evidence is unknown.'}, criteria, dependsOn:['sum'] },
+    ]});
+    assert.equal(plan.isError,false,plan.content);
+    const r = await invoke('run_local',{work,step:'sum'});
+    assert.equal(r.data?.state,'completed',r.content);
+    assert.deepEqual(r.data.evidence,{result:{schemaMatch:true,sum:9},modelCalls:0,packet:{...pin,bytes:Buffer.byteLength(fileText)}});
+    const details = (await invoke('status',{work,step:'sum'})).data;
+    assert.equal(details.step.state,'awaiting_review');
+    assert.deepEqual(details.history[0].localReceipt,{state:'completed',result:{schemaMatch:true,sum:9},modelCalls:0,packet:{...pin,bytes:Buffer.byteLength(fileText)}});
+    assert.equal((await invoke('run_local',{work,step:'opinion'})).isError,true);
+    assert.equal(requests.length,at);
+    assert.equal((await invoke('review',{work,step:'sum',attempt:r.data.attempt,decision:'accepted',reason:'Checked 2+3+4 and the pinned field name'})).isError,false);
+    const reviewed = await invoke('run_local',{work,step:'opinion'});
+    assert.equal(reviewed.data?.state,'completed',reviewed.content);
+    assert.equal(requests.length,at+1);
+    const messages = requests[at].messages;
+    assert.ok(JSON.stringify(messages).includes(goal) && JSON.stringify(messages).includes(criteria));
+    assert.doesNotMatch(JSON.stringify(messages),/UNRELATED_PARENT_HISTORY|RAW_FIXTURE_ONLY|Bounded aggregate|PRIVATE_SAVED_PROFILE/);
+    assert.deepEqual(requests[at].tools ?? [],[]);
+    assert.equal((await invoke('status',{work,step:'opinion'})).data.step.state,'awaiting_review');
+    assert.ok(JSON.stringify(bridge.core.handlers.call('conversation:get-messages')).includes('UNRELATED_PARENT_HISTORY'));
+  });
+
+  // Compare one batched legacy delegation (not a call per field) with one fixed
+  // workflow. A deterministic loopback respondent is an ideal first-pass baseline,
+  // not evidence of live model quality, pricing or provider latency.
+  await t.test('same arithmetic, evidence and independent review with a model-assisted vs pure local step', async sub => {
+    const data = { names:['MA20','MA60'], selected:1, outcomes:[5,null,-1], denominator:'non_missing' };
+    const file = JSON.stringify(data), pin = {path:'sample.json',sha256:createHash('sha256').update(file).digest('hex')};
+    fs.writeFileSync(path.join(cwd,pin.path),file);
+    fs.writeFileSync(path.join(cwd,'recompute.py'),'import json\ndef main(i,p):\n    d=json.loads(p); values=[n for n in d["outcomes"] if n is not None]\n    return {"field":d["names"][d["selected"]], "count":len(values), "sum":sum(values), "basis":d["denominator"]}\n');
+    const criteria='Recompute selected field, eligible count, sum and basis.';
+    const gold={field:'MA60',count:2,sum:4,basis:'non_missing'};
+    for (const route of ['model-assisted','pinned']) {
+      const work=`compare-${route}`, at=requests.length, start=performance.now();
+      const executor=route==='pinned'?{kind:'python',script:'recompute.py',packet:pin,roles:[]}:
+        {kind:'subagent',task:criteria+'\nRAW_FIXTURE='+file+'\nEND_FIXTURE'};
+      metricReply=body=>{ const text=body.messages.flatMap(m=>typeof m.content==='string'?[m.content]:(m.content ?? []).map(p=>p.text ?? '')).join('\n');
+        const d=JSON.parse(/RAW_FIXTURE=([^\n]+)\nEND_FIXTURE/u.exec(text)[1]), observed=d.outcomes.filter(n=>n!==null);
+        return JSON.stringify({field:d.names[d.selected],count:observed.length,sum:observed.reduce((a,b)=>a+b,0),basis:d.denominator}); };
+      const p=await invoke('plan',{work,goal:'Synthetic recalculation',steps:[{id:'compute',output:'Four facts',criteria,executor}]});
+      assert.equal(p.isError,false,p.content);
+      const r=await invoke('run_local',{work,step:'compute'}); assert.equal(r.data?.state,'completed',r.content);
+      const proof=r.data.evidence ?? (await invoke('status',{work,step:'compute'})).data.history.at(-1).localReceipt;
+      assert.deepEqual(typeof proof.result==='string'?JSON.parse(proof.result):proof.result,gold);
+      const review=await invoke('review',{work,step:'compute',attempt:r.data.attempt,decision:'accepted',reason:'Verified MA60, 2 nonmissing values, 5+(-1)=4 and basis against independent key'});
+      assert.equal(review.data?.decision,'accepted',review.content);
+      const calls=requests.length-at; assert.equal(calls,route==='pinned'?0:1);
+      sub.diagnostic(JSON.stringify({fixtureOnly:true,route,acceptedSteps:1,modelHttpRequests:calls,revisions:0,planThroughReviewMs:+(performance.now()-start).toFixed(1)}));
+    }
+    metricReply=undefined;
+  });
 });

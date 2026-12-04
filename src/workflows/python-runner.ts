@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer';
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 
@@ -5,6 +6,9 @@ export const PYTHON_SOURCE_LIMIT = 8 * 1024;
 export const PYTHON_INPUT_LIMIT = 2 * 1024;
 export const PYTHON_TASK_LIMIT = 4 * 1024;
 export const PYTHON_FRAME_LIMIT = 32 * 1024;
+export const PYTHON_PACKET_LIMIT = 64 * 1024;
+const PACKET_CHUNK = 12 * 1024;
+const PACKET_RESULT_LIMIT = 2048;
 export const PYTHON_CALL_LIMIT = 8;
 export const PYTHON_BATCH_LIMIT = 3;
 
@@ -224,9 +228,13 @@ function decodeCall(value: unknown, id: number): PythonWorkflowCall {
 
 export async function runPythonWorkflow(launcher: PythonWorkflowLauncher, source: Buffer, input: string,
   dispatch: (calls: PythonWorkflowCall[], parallel: boolean, signal: AbortSignal) => Promise<PythonChildReceipt[]>,
-  parentSignal: AbortSignal): Promise<unknown> {
+  parentSignal: AbortSignal, packet?: Buffer): Promise<unknown> {
   parentSignal.throwIfAborted();
   if (!source.length || source.length > PYTHON_SOURCE_LIMIT || !workflowText(input, PYTHON_INPUT_LIMIT)) throw protocol();
+  // Snapshot before the first await so validation and transmission use identical bytes.
+  if (packet !== undefined && (!Buffer.isBuffer(packet) || packet.length > PYTHON_PACKET_LIMIT)) throw protocol();
+  const captured = packet === undefined ? undefined : Buffer.from(packet);
+  if (captured && !isUtf8(captured)) throw protocol();
   const transport = await launcher.launch(parentSignal);
   const signal = transport.signal ? AbortSignal.any([parentSignal, transport.signal]) : parentSignal;
   let cleanup: Promise<void> | undefined;
@@ -236,13 +244,22 @@ export async function runPythonWorkflow(launcher: PythonWorkflowLauncher, source
   };
   signal.addEventListener('abort', stop, { once: true });
   try {
-    await pipe(signal, () => transport.send(frame({ kind: 'start', source: source.toString('base64'), input })));
+    await pipe(signal, () => transport.send(frame({ kind: 'start', source: source.toString('base64'), input,
+      ...(captured === undefined ? {} : { packetBytes: captured.length }) })));
+    if (captured) {
+      for (let offset = 0; offset < captured.length; offset += PACKET_CHUNK) {
+        const data = captured.subarray(offset, offset + PACKET_CHUNK).toString('base64');
+        await pipe(signal, () => transport.send(frame({ kind: 'packet', data })));
+      }
+    }
     let id = 1;
     for (;;) {
       const message = decode(await pipe(signal, () => transport.receive()));
       signal.throwIfAborted();
       if (message.kind === 'done' && workflowKeys(message, 'kind', 'result')) {
-        const value = JSON.parse(frame(message.result)); // Reject non-finite and oversized values.
+        const serialized = frame(message.result); // Reject non-finite and oversized values.
+        if (captured && Buffer.byteLength(serialized) - 1 > PACKET_RESULT_LIMIT) throw protocol(); // Exclude LF.
+        const value = JSON.parse(serialized);
         if (await pipe(signal, () => transport.receive()) !== null) throw protocol();
         signal.throwIfAborted();
         return value;
@@ -254,6 +271,7 @@ export async function runPythonWorkflow(launcher: PythonWorkflowLauncher, source
         signal.throwIfAborted();
         throw diagnostic;
       }
+      if (captured) throw protocol(); // Worker-controlled stdout can bypass the Python helpers.
       let calls: PythonWorkflowCall[];
       const parallel = message.kind === 'batch';
       if (parallel && workflowKeys(message, 'kind', 'calls') && Array.isArray(message.calls) &&

@@ -3,6 +3,7 @@ import { effect } from '../../vendor/signals-core.js';
 import { conversationEntries } from './entry-state.js';
 import { features } from './feature-state.js';
 import { lang } from '../i18n.js';
+import { openResourceDialog } from './resource-dialog.js';
 import { mountResource } from './resource-view.js';
 import { closeOtherPanels } from '../panel-manager.js';
 const host = document.getElementById('sidebar-conversations');
@@ -51,15 +52,10 @@ function openWelcome(entry){
 function openPanel(entry){
   if(!entries.some(e=>sameResource(e,entry)))return;
   closeWelcome();closeOtherPanels();resourceDialog?.dialog.close();
-  const dialog=document.createElement('dialog');dialog.className='conversation-resource-dialog';dialog.setAttribute('aria-label',entry.label);
-  // Keep modal keys away from chat shortcuts; retain native Escape and focus traversal.
-  dialog.addEventListener('keydown',event=>event.stopPropagation());
-  const close=document.createElement('button');close.type='button';close.className='p-icon-btn';close.textContent='×';close.setAttribute('aria-label',text('关闭','Close'));
-  const title=document.createElement('h2');title.className='p-title';title.textContent=entry.label;
-  const header=document.createElement('header');header.className='p-head';header.append(title,close);
-  const content=document.createElement('div');content.className='p-body extension-resource-host';dialog.append(header,content);document.body.append(dialog);
-  let dispose;const cleanup=()=>{dispose?.();dialog.remove();if(resourceDialog?.dialog===dialog)resourceDialog=null;};close.onclick=()=>dialog.close();dialog.addEventListener('close',cleanup,{once:true});
-  dispose=mountResource(content,{pluginId:entry.pluginId},entry.resource);resourceDialog={dialog,entry};dialog.showModal();close.focus();
+  const dialog=openResourceDialog({pluginId:entry.pluginId},entry.resource,entry.label,closed=>{
+    if(resourceDialog?.dialog===closed)resourceDialog=null;
+  });
+  resourceDialog={dialog,entry};
 }
 
 function render(){

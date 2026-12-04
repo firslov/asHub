@@ -11,6 +11,7 @@ type ClientConfiguration = { baseURL?: string; apiKey?: string; model?: string }
 type ProxyError = Error & { type: string; error: { status: number; retryable: boolean; partial?: boolean; retry_after?: string } };
 const guarded = new WeakSet<object>();
 const endpoints = new Map<string, { registrations: number }>();
+export const isManagedCodexEndpoint = (baseURL: string | undefined) => !!baseURL && endpoints.has(baseURL);
 const configChanged = (current: ClientConfiguration | undefined, original: ClientConfiguration): boolean =>
   (["baseURL", "apiKey", "model"] as const).some(key => current?.[key] !== original[key]);
 
@@ -96,7 +97,7 @@ export function guardCodexRetries(value: unknown, notify: (message: string) => v
   client.stream = async function (options) {
     const receiver = this, { maxRetries, headersTimeoutRetries } = policy();
     const requestConfig = { ...receiver.config };
-    let codexRequest = !!initialEndpoint || endpoints.has(receiver.config?.baseURL ?? "");
+    let codexRequest = !!initialEndpoint || isManagedCodexEndpoint(receiver.config?.baseURL);
     return (async function* () {
       let deadlineRetries = 0;
       for (let attempt = 0; ; attempt++) {

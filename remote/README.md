@@ -197,8 +197,7 @@ enabling memory requires explicit authorization on the desktop. Memory collectio
 and recall stay restricted to the dedicated assistant conversation. Older desktops
 retain ordinary conversation access and their existing resource controls.
 
-Project activity summaries reflect authorized continuation workflows; the gateway
-does not independently schedule work or retry uncertain operations. Browser file
+Project activity hints omit completed or limit-stopped work. With Project Management 0.9.6 and Device Interconnect 0.2.2 or later, expand a project and open **工作流** (协作进度 on older clients) for its shared coordinator's read-only current/ended plans, settled round counts and exact stop reason. Projects with multiple shared coordinators offer a coordinator picker. The separate **协作任务** list distinguishes running and ended member tasks, including on older desktops; task completion is not plan acceptance. No ledger, review body or grant is copied to the gateway. The gateway does not independently schedule work or retry uncertain operations. Browser file
 approvals preserve desktop-only download review and persistent grant boundaries.
 
 Acceptance includes `npm run test:assistant` in WebKit and Chromium, in addition

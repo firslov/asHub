@@ -4,7 +4,7 @@ import type { SessionStore } from "../history/session-store.js";
 import type { Capture } from "../history/capture.js";
 import type { CollaborationTasks } from "../collaboration.js";
 
-export interface QueuedMessage { revision?: number; delivery?: "queue" | "steer"; id: string; query: string; images?: Array<{ id?: string; data?: string; mimeType: string }> }
+export interface QueuedMessage { revision?: number; delivery?: "queue" | "steer"; id: string; query: string; queuedAt?: number; images?: Array<{ id?: string; data?: string; mimeType: string }> }
 
 export interface Session {
   /** Host-owned invalidation hook; never passed to extensions. */
@@ -59,7 +59,7 @@ export interface Session {
   queueMutations?: Map<string, { fingerprint: string; item: QueuedMessage }>;
   lastTurnError?: boolean;
   lastTurnErrorAt?: number;
-  pendingPermissions?: Map<string, { expiresAt: number; requiresDesktop?: boolean; deciding?: boolean; outcome?: PermissionOutcome }>;
+  pendingPermissions?: Map<string, { taskId?: string; local?: { projectId: string; owner: string; attemptId: string }; expiresAt: number; requiresDesktop?: boolean; deciding?: boolean; outcome?: PermissionOutcome; replayFrame?: string }>;
   store?: SessionStore;
   capture?: Capture;
   _cancelled?: boolean;

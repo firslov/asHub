@@ -6,7 +6,6 @@ import { validateDeclarativeUI, fieldDefaultValue, panelKey } from './declarativ
 import { registerPanel, unregisterPanel } from '../panel-manager.js';
 import { t } from '../i18n.js';
 import { PluginConfigForm } from './plugin-config-form.js';
-import { projectProgressPanel } from './project-progress.js';
 
 const node = (tag, className, content) => {
   const element = document.createElement(tag); element.className = className;
@@ -16,12 +15,12 @@ const node = (tag, className, content) => {
 
 // Every DOM node and event handler is created by the host. No markup, routes,
 // executable paths or event names are accepted from third-party manifests.
-export function mountDeclarativeUI(feature, { menuHost, panelHost, input = document.getElementById('query'), drafts = new Map() }) {
+export function mountDeclarativeUI(feature, { menuHost, panelHost, projectResource, input = document.getElementById('query'), drafts = new Map() }) {
   const ui = validateDeclarativeUI(feature.ui);
   const disposers = [];
-  const projectPanel = projectProgressPanel(feature);
   for (const definition of ui.panels) {
-    if (definition.id === projectPanel?.id) continue;
+    const components = definition.components.filter(c => !(c.type === 'resource' && c.id === projectResource));
+    if (!components.length && definition.components.length) continue;
     const key = panelKey(feature.id, definition.id);
     const trigger = node('button', 'toolbar-btn extension-menu');
     // Use the same optical size and stroke as the toolbar, never a font glyph.
@@ -49,7 +48,7 @@ export function mountDeclarativeUI(feature, { menuHost, panelHost, input = docum
     const close = node('button', 'p-icon-btn', '×'); close.type = 'button'; close.setAttribute('aria-label', t('features.close'));
     const body = node('div', 'p-body extension-body'); head.append(heading, close); panel.append(head, body);
     const fields = [];
-    for (const component of definition.components) {
+    for (const component of components) {
       if (component.type === 'resource') {
         const resource = node('div', 'extension-resource-host');body.append(resource);
         disposers.push(mountResource(resource, feature, component.id, {openConversation:openTab, onTitle(title) {

@@ -17,23 +17,36 @@ const { once } = require('node:events');
   const hub = e.hub().startHub({host:'127.0.0.1',port:0,webRoot:path.join(root,'web'),makeBridge:o=>new TestBridge(o)});
   await once(hub.server,'listening'); const base = `http://127.0.0.1:${hub.server.address().port}`;
   let reader;
-  async function readTo(marker) {
-    let text='';
-    while (!text.includes(marker)) { const next=await reader.read(); if(next.done) break; text+=Buffer.from(next.value).toString(); }
-    assert(text.includes(marker), 'missing '+marker); return text;
+  function framesFrom(stream) {
+    const decoder = new TextDecoder(); let buffer = '';
+    return async function through(marker) {
+      const frames = [];
+      for (;;) {
+        const i = buffer.indexOf('\n');
+        if (i < 0) {
+          const next = await stream.read();
+          if (next.done) throw Error('missing '+marker);
+          buffer += decoder.decode(next.value, {stream:true}); continue;
+        }
+        const line = buffer.slice(0,i); buffer = buffer.slice(i+1);
+        if (!line.startsWith('data: ')) continue;
+        const frame = JSON.parse(line.slice(6)); frames.push(frame);
+        if (frame.meta.name === marker) return frames;
+      }
+    };
   }
   try {
     const sid = (await (await fetch(base+'/sessions',{method:'POST',body:JSON.stringify({cwd:e.dir})})).json()).instanceId;
     await fetch(base+`/${sid}/submit`,{method:'POST',body:JSON.stringify({query:'question'})}); await began;
     reader=(await fetch(base+`/events?subs=${sid}:all`,{signal:AbortSignal.timeout(10000)})).body.getReader();
-    const liveReplay = await readTo('hub:replay-done');
-    const liveEnd = liveReplay.split('\n').filter(s=>s.startsWith('data: ')).map(s=>JSON.parse(s.slice(6)))
-      .find(frame=>frame.meta.name==='hub:replay-done');
-    assert(liveEnd?.payload?.activity === true, 'the Hub marks live activity independently of the replay contents');
-    proceed(); await readTo('agent:processing-done'); await reader.cancel();
+    const joined = framesFrom(reader), prefix = await joined('hub:replay-done');
+    assert(prefix.at(-1)?.payload?.activity === true, 'the Hub marks live activity independently of the replay contents');
+    assert(prefix.some(f=>f.meta.name==='agent:response-segment' && f.payload.text==='First part. '), 'missing stored prefix');
+    proceed(); const tail = await joined('agent:processing-done'); await reader.cancel();
+    assert(tail.some(f=>f.meta.name==='agent:response-chunk' && f.payload.blocks?.some(b=>b.text==='Final part.')), 'missing live tail on original connection');
+    console.log('JOIN '+JSON.stringify([...prefix,...tail]));
     reader=(await fetch(base+`/events?subs=${sid}:all`,{signal:AbortSignal.timeout(10000)})).body.getReader();
-    const text=await readTo('hub:replay-done');
-    const frames=text.split('\n').filter(s=>s.startsWith('data: ')).map(s=>JSON.parse(s.slice(6)));
+    const frames=await framesFrom(reader)('hub:replay-done');
     const parts=frames.filter(d=>['agent:response-segment','agent:response-done'].includes(d.meta.name));
     assert(parts.length===3 && parts[0].payload.text==='First part. ' && parts[2].payload.text==='Final part.','unexpected Hub replay order');
     console.log('REPLAY '+JSON.stringify(frames));

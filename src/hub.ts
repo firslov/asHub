@@ -15,13 +15,15 @@ import { createProviderBalanceService } from "./services/provider-balance.js";
 import { createSkillsMarketplaceService } from "./services/skills-marketplace.js";
 import { handleFeatureRequest, type FeatureServices } from "./transport/feature-http.js";
 import { ApplicationExtensionRegistry, type ApplicationExtensionContext } from "./extensions/application.js";
+import { isProjectManagementBroker } from './project-management-broker.js';
 import { installedApplicationDefinitions } from "./extensions/installed.js";
 import { HOST_PLUGIN_CAPABILITIES } from "./extensions/manifest.js";
 import { handleProjectRequest } from "./transport/project-http.js";
 import type { HostSnapshot } from "./services/host-contract.js";
 import type { Session, QueuedMessage } from "./services/session-types.js";
 import { createHostAccess } from "./services/host-service.js";
-import { createConversationAccess } from "./services/conversation-service.js";
+import { createConversationAccess, dispatchId } from "./services/conversation-service.js";
+import type { ApplicationCollaborationService } from "./extensions/services.js";
 import { SessionService } from "./services/session-service.js";
 import { ProjectService } from "./services/project-service.js";
 import { projectWorkerGrant } from "./services/project-worker-policy.js";
@@ -33,7 +35,8 @@ import { HostOperations, type HostAccess } from "./host-operations.js";
 import { reasoningProfile, SessionThinking } from "./providers/reasoning.js";
 import { mobileReplayStart, mobileReplayFrame } from "./remote/replay.js";
 import { readNetworkPolicy, writeNetworkPolicy } from "./network-policy.js";
-import { CollaborationTasks } from "./collaboration.js";
+import { approvalOrigin, listWorkflowRequests } from './services/workflow-requests.js';
+import { CollaborationTasks, validDispatchKey } from "./collaboration.js";
 import { serveArtifact, openArtifact } from "./artifacts.js";
 import { ImageResources } from "./image-resources.js";
 /**
@@ -77,6 +80,7 @@ import { SessionStore, type AgentMessage, type HistoryWriterLifecycle } from "./
 import { createCapture, tagMessagesWithEntryIds, readEntryIdTags, type Capture } from "./history/capture.js";
 import { extractText, extractImages, snippet, stripContextWrappers, summarizeMessage, isSystemNoteMessage } from "./history/summarize.js";
 import { createCompactionStrategy } from "./history/compaction-strategy.js";
+import { desktopHistory, historyPage } from "./history/desktop-history.js";
 import { invalidateGlobalSkillsCache } from "agent-sh/skills";
 
 export interface HubOpts {
@@ -1255,15 +1259,17 @@ export function startHub(opts: HubOpts): {
     changed:()=>hostEvents.publish('extensions'),
   });
   opts.pluginConversation = (sessionId, pluginId, entryKeys) => conversationEntries.matchesSession(pluginId, entryKeys, sessionId);
-  const interactions = new PluginInteractions(extensionMessages, id => extensions.requireActive('plugin-' + id), lifecycle.signal, (id, action) => extensions.run('plugin-' + id, action), background, conversationEntries, sharing);
+  const interactions = new PluginInteractions(extensionMessages, id => extensions.requireActive('plugin-' + id), lifecycle.signal, (id, action) => extensions.run('plugin-' + id, action), background, conversationEntries, sharing, () => hostEvents.publish('extensions'));
   const hostService = {
     capabilities: () => JSON.parse(JSON.stringify(HOST_CAPABILITIES)),
     snapshot: () => JSON.parse(JSON.stringify(hostSnapshot())),
     subscribe: (listener: Parameters<HostEvents['subscribe']>[0]) => hostEvents.subscribe(listener),
   };
   extensions = new ApplicationExtensionRegistry({ settingsFile: settingsPath(), capabilities: HOST_PLUGIN_CAPABILITIES,
+    projectResources: id => interactions.projectResources(id),
     discover: () => {
-      return installedApplicationDefinitions(settingsPath(), { enableBrowserPages: opts.enableBrowserPages, bindServices: (id, context, manifest) => {
+      return installedApplicationDefinitions(settingsPath(), { enableBrowserPages: opts.enableBrowserPages, bindServices: (id, context, manifest, entry) => {
+        const brokerActive = () => isProjectManagementBroker(id, pluginCatalog(settingsPath()).find(p => p.id === id));
         const capabilities = manifest.requires.capabilities;
         const history = background.bind(id, context.signal);
         const entries = conversationEntries.bind(id, context.signal);
@@ -1283,11 +1289,33 @@ export function startHub(opts: HubOpts): {
           } })} : {}),
           activities: pluginActivities.bind(id, context.signal),
           collaboration: Object.freeze({
-            ...(manifest.id === 'ashub-project-management' ? { async dispatchInlineReview({ grantId, owner, projectId, recipientId, requestKey, message, before }: {
+            ...(isProjectManagementBroker(id, entry) ? {
+              workflowRequests({ projectId, owner }: { projectId: string; owner: string }) {
+                context.signal.throwIfAborted();
+                const project = brokerActive() && projects.list().find(p => p.id === projectId);
+                return project ? listWorkflowRequests(sessions, project.sessionIds, projectId, owner) : [];
+              },
+              lookupDispatchReceipt({ owner, projectId, requestKey }: {owner: string; projectId: string; requestKey: string}):
+                ReturnType<NonNullable<ApplicationCollaborationService['lookupDispatchReceipt']>> {
+                context.signal.throwIfAborted();
+                try {
+                  if (!brokerActive() || !validDispatchKey(requestKey) || projects.list().find(p => p.sessionIds.includes(owner))?.id !== projectId)
+                    return {state: 'unavailable'};
+                  // Reuse the sender/project/recipient checks of the foreground lookup.
+                  const receipt = opts.conversationAccess!(owner).dispatchReceipt!({requestKey}, context.signal);
+                  if (receipt) return receipt.projectId === projectId ? {state: 'accepted', receipt} : {state: 'unavailable'};
+                  return {state: opts.collaboration!.isDispatching(dispatchId(owner, requestKey), projectId) ? 'dispatching' : 'not_found'};
+                } catch { return {state: 'unavailable'}; }
+              },
+              async dispatchInlineReview({ grantId, owner, projectId, recipientId, requestKey, message, before }: {
               grantId: string; owner: string; projectId: string; recipientId: string; requestKey: string; message: string; before(): void;
             }) {
               const signal = context.signal;
-              const validate = () => extensionMessages.assertInlineReview(id, grantId, owner, projectId, { recipientId, requestKey, message }, signal);
+              const validate = () => {
+                signal.throwIfAborted();
+                if (!brokerActive()) throw Error('Inline review is unavailable');
+                extensionMessages.assertInlineReview(id, grantId, owner, projectId, { recipientId, requestKey, message }, signal);
+              };
               validate();
               const access = opts.conversationAccess!(owner);
               await access.send(recipientId, message, signal, requestKey, { admit: () => { validate(); before(); }, externalSend: validate });
@@ -1522,7 +1550,9 @@ export function startHub(opts: HubOpts): {
     if (req.method === "GET" && url === "/api/sessions/pinned") return listPinnedSessions(res);
     if (req.method === "GET" && url.startsWith("/events")) {
       const params = new URLSearchParams(url.split("?")[1] ?? "");
-      return openSseMulti(req, res, sessions, params.get("subs") ?? "", params.get("since") ?? "", params.get("view") === "mobile");
+      const view = params.get('view');
+      return openSseMulti(req, res, sessions, params.get('subs') ?? '', params.get('since') ?? '',
+        view === 'mobile' || view === 'mobile-paged', view === 'mobile-paged');
     }
     if (req.method === "GET" && url.startsWith("/fs")) {
       const params = new URLSearchParams(url.split("?")[1] ?? "");
@@ -1574,6 +1604,16 @@ export function startHub(opts: HubOpts): {
         const file = path.join(SESSIONS_DIR, `${id}.jsonl`);
         if (!session.store && fs.existsSync(file)) session.store = new SessionStore(file, { metaPath: sessionMetaPath(id), ...session._historyWriterLifecycle });
         return rest === "/tree" ? treeEndpoint(res, session) : branchEndpoint(res, session);
+      }
+      if (req.method === 'GET' && rest === '/conversation-history') {
+        const params = new URLSearchParams(rawRest.split('?')[1] ?? '');
+        const detail = params.has('detail');
+        const token = params.get(detail ? 'detail' : 'before');
+        const index = session.store?.getTranscript();
+        const page = index && token && historyPage(index, token, detail);
+        res.writeHead(page ? 200 : 409, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(page || { error: 'History position unavailable; reopen the conversation.' }));
+        return;
       }
       // Lazy-init bridge for restored sessions that haven't been activated yet.
       try {
@@ -2332,7 +2372,7 @@ const sessionLifecycle = new SessionLifecycle({
   },
   history: {
     Store: SessionStore, createCapture, createCompactionStrategy,
-    withContextLock, rebuildReplay, synthesizeBranchFrames,
+    withContextLock, publishCompaction, synthesizeBranchFrames,
     migrateLegacyQueryTags, tagLastQueryFrame,
   },
   events: { routeEvent, pushFrame, sseFrame, isDroppedRestoreFrame, parseFrameName, replayFrameId },
@@ -2500,6 +2540,7 @@ function routeEvent(session: Session, e: BusEvent): void {
   if (e.name === "permission:request") {
     const p = e.payload as { requestId: string; expiresAt?: number; scope?: string; requiresDesktop?: boolean };
     (session.pendingPermissions ??= new Map()).set(p.requestId, {
+      ...approvalOrigin(session, p),
       expiresAt: p.expiresAt ?? Date.now() + 30_000,
       requiresDesktop: p.requiresDesktop === true || p.scope === "site" || p.scope === "daily7",
     });
@@ -2785,6 +2826,7 @@ function pushTransientFrame(session: Session, frame: string): void {
   }
 }
 
+const latestDesktopQueries = new WeakMap<Session, string>();
 function pushFrame(session: Session, name: string, frame: string, opts?: { transient?: boolean }): void {
   // Session closed/archived: drop late bridge events entirely.  Their
   // frames were never seen by a client, and persisting them would
@@ -2801,6 +2843,19 @@ function pushFrame(session: Session, name: string, frame: string, opts?: { trans
     try { session.collaboration?.event(session.id, name, JSON.parse(frame.split("data: ")[1]!).payload); } catch {}
   }
   if (name === "agent:cancelled") session.collaboration?.event(session.id, name, {});
+  if (name === 'agent:query' && frame.length <= 48 * 1024) {
+    try {
+      const p = JSON.parse(frame.slice(frame.indexOf('\ndata: ') + 7).trimEnd()).payload;
+      if (!p?.command && !p?.steering) latestDesktopQueries.set(session, frame);
+    } catch { /* Not a usable display frame. */ }
+  }
+  if (name === 'permission:request' && session.pendingPermissions?.size) {
+    try {
+      const p = JSON.parse(frame.slice(frame.indexOf('\ndata: ') + 7).trimEnd()).payload;
+      const pending = session.pendingPermissions.get(p?.requestId);
+      if (pending) pending.replayFrame = frame;
+    } catch { /* Ignore malformed bridge events; never synthesize an approval. */ }
+  }
   if (opts?.transient) {
     pushTransientFrame(session, frame);
   } else if (REPLAY_NAMES.has(name) && !session._needsRestore) {
@@ -3516,6 +3571,49 @@ function permissionReplayFrame(session: Session, frame: string): string {
   });
 }
 
+const desktopSubscribers = new WeakMap<http.ServerResponse, Set<string>>();
+function recentDesktopFrames(session: Session, frames: string[], prependBranch = false) {
+  const index = session.store?.getTranscript();
+  const recent = desktopHistory(frames, parseFrameName, index, session.isProcessing);
+  const meta = (name: string) => ({ source: session.id, ts: Date.now(), name });
+  const out = prependBranch ? [sseFrame(meta('hub:branch-switched'), {})] : [];
+  out.push(sseFrame(meta('hub:conversation-history'), recent.metadata));
+  const activeQuery = session.isProcessing && latestDesktopQueries.get(session);
+  if (activeQuery && !recent.frames.includes(activeQuery)) {
+    const {meta: queryMeta, payload} = JSON.parse(activeQuery.slice(activeQuery.indexOf('\ndata: ') + 7).trimEnd());
+    if (!payload?.entryId) {
+      // Keep the original query identity, including its upload refs when
+      // they fit, even if earlier durable messages contain identical text.
+      out.push(Buffer.byteLength(activeQuery) <= 48 * 1024 ? activeQuery
+        : `id: ${replayFrameId(activeQuery)}\ndata: ${JSON.stringify({meta:queryMeta, payload:{query: String(payload?.query ?? '').slice(0,2048).replace(/[\uD800-\uDBFF]$/, ''), queryId: payload?.queryId}})}\n\n`);
+    }
+  }
+  out.push(...recent.frames.filter(f => !['hub:branch-switched', 'agent:queued', 'agent:queue-updated'].includes(parseFrameName(f))));
+  if (recent.seal) out.push(sseFrame(meta('agent:processing-done'), {}));
+  // A live consent request is a control, not historical detail. Retain its
+  // original payload if the history window did not include it.
+  const selected = new Set(recent.frames);
+  for (const approval of session.pendingPermissions?.values() ?? []) {
+    if (approval.expiresAt > Date.now() && approval.replayFrame && !selected.has(approval.replayFrame)) out.push(approval.replayFrame);
+  }
+  // Queue cards are live controls, not historical detail. A consumed query's
+  // frame may have been replaced by its durable row, so old add/update frames
+  // cannot tell us which cards still belong in the UI.
+  if (!session.queuedItems?.size) return out;
+  const queuedMeta = meta('agent:queued');
+  const queue = Array.from(session.queuedItems.values(), item => ({ id: nextFrameId(), payload: { ...item, queueId: item.id } }));
+  // Snapshot order, fields and sequence IDs before the writer can yield.
+  // Serialize one item at a time, outside the history byte budget: the writer
+  // chunks large frames without truncating editable text or attachment refs.
+  return (function* () {
+    yield* out;
+    for (const { id, payload } of queue) {
+      const meta = { ...queuedMeta, ts: payload.queuedAt ?? queuedMeta.ts };
+      yield `id: ${id}\ndata: ${JSON.stringify({ meta, payload })}\n\n`;
+    }
+  })();
+}
+
 async function openSseMulti(
   req: http.IncomingMessage,
   res: http.ServerResponse,
@@ -3523,11 +3621,12 @@ async function openSseMulti(
   subsParam: string,
   sinceParam: string,
   mobile = false,
+  pagedMobile = false,
 ): Promise<void> {
   const subs = subsParam.split(",").map((s) => {
     const [id, tailStr, cursor] = s.split(":");
     const tail = tailStr === "all" ? Infinity : Math.max(0, Number(tailStr ?? "50") || 0);
-    return { id: id ?? "", tail, cursor: cursor !== undefined && /^\d+$/.test(cursor) ? Number(cursor) : undefined };
+    return { id: id ?? "", tail: tailStr === 'recent' ? 1 : tail, recent: (!mobile || pagedMobile) && tailStr === 'recent', cursor: cursor !== undefined && /^\d+$/.test(cursor) ? Number(cursor) : undefined };
   }).filter((s) => s.id);
 
   const headerLast = req.headers["last-event-id"];
@@ -3586,7 +3685,9 @@ async function openSseMulti(
     detach(session);
     return false;
   };
-  await Promise.all(uniqueSubs.map(async ({ id, tail, cursor, session }) => {
+  const recentIds = new Set<string>();
+  desktopSubscribers.set(res, recentIds);
+  await Promise.all(uniqueSubs.map(async ({ id, tail, recent, cursor, session }) => {
     const since = cursor ?? globalSince;
     if (!session) {
       const errFrame = `id: ${nextFrameId()}\ndata: ${JSON.stringify({ meta: { source: id, ts: Date.now(), name: "ui:error" }, payload: { message: "Session not found." } })}\n\n`;
@@ -3621,13 +3722,15 @@ async function openSseMulti(
       // empty turn. Live clients already rendered the chunks and skip the
       // segment frame (hasReply/sawLiveSegment guard in the frontend).
       flushSegment(session);
-      const start = mobile ? mobileReplayStart(session.replay) : tail === Infinity ? 0 : Math.max(0, session.replay.length - tail);
-      if (mobile) writer.write(sseFrame({ source: id, ts: Date.now(), name: "hub:history-window" }, { recent: true, hasEarlier: start > 0 }));
+      const bounded = recent && session.kind === 'agent' && !!session.store;
+      if (bounded) recentIds.add(id);
+      const start = bounded ? 0 : mobile ? mobileReplayStart(session.replay) : tail === Infinity || recent ? 0 : Math.max(0, session.replay.length - tail);
+      if (mobile && !bounded) writer.write(sseFrame({ source: id, ts: Date.now(), name: 'hub:history-window' }, { recent: true, hasEarlier: start > 0 }));
       // Capture references before yielding; live frames are admitted after this
       // batch and must never also appear inside the historical source.
-      const replay = session.replay.slice(start);
+      const replay = bounded ? recentDesktopFrames(session, session.replay) : session.replay.slice(start);
       void writer.replay((function* () {
-        for (const frame of replay) yield permissionReplayFrame(session, mobile ? mobileReplayFrame(frame) : frame);
+        for (const frame of replay) yield permissionReplayFrame(session, mobile && !bounded ? mobileReplayFrame(frame) : frame);
       })());
       if (session.lastAgentInfo) {
         const meta = { source: id, ts: Date.now(), id: `hub:${id}:reemit:agent:info`, name: "agent:info" };
@@ -3819,7 +3922,8 @@ async function submitQuery(session: Session, query: string,
     if (taskId && queueId) session.collaboration?.bindQueue(taskId, queueId);
     if (queued) {
       (session.queuedQueries ??= []).push(query);
-      (session.queuedItems ??= new Map()).set(queueId!, { id: queueId!, query, ...(imageRefs?.length ? { images: imageRefs } : {}) });
+      (session.queuedItems ??= new Map()).set(queueId!, { id: queueId!, query, queuedAt: session.lastModified,
+        ...(imageRefs?.length ? { images: imageRefs } : {}) });
     }
     else if (taskId) session.collaboration?.start(taskId);
     if (!queued) {
@@ -3891,7 +3995,8 @@ async function submitQuery(session: Session, query: string,
           const item = queueId ? session.queuedItems?.get(queueId) : undefined;
           if (!item) return; // Already consumed/withdrawn: never resurrect pending UI.
           item.delivery = result.stopReason === "steering" ? "steer" : "queue";
-          pushFrame(session, "agent:queued", sseFrame(meta("agent:queued"), { query, queueId, delivery: item.delivery, ...(imageRefs?.length ? { images: imageRefs } : {}) }));
+          pushFrame(session, "agent:queued", sseFrame({ ...meta("agent:queued"), ts: item.queuedAt ?? Date.now() },
+            { query, queueId, delivery: item.delivery, ...(imageRefs?.length ? { images: imageRefs } : {}) }));
           return;
         }
         settled?.(session._cancelled ? "cancelled" : "completed");
@@ -4604,7 +4709,9 @@ async function tagLastQueryFrame(session: Session): Promise<void> {
           queryId = inner.payload?.queryId ?? (frameId === null ? undefined : String(frameId));
           inner.payload = { ...inner.payload, entryId, queryId };
           const idLine = f.split("\n").find((l) => l.startsWith("id: "));
-          session.replay[idx] = `${idLine ?? ""}\ndata: ${JSON.stringify(inner)}\n\n`;
+          const tagged = `${idLine ?? ""}\ndata: ${JSON.stringify(inner)}\n\n`;
+          session.replay[idx] = tagged;
+          if (latestDesktopQueries.get(session) === f) latestDesktopQueries.set(session, tagged);
         }
       } catch { /* leave frame as-is; the tag frame below still covers it */ }
       // Wrong frame at this index (a splice shifted the array after the
@@ -4674,7 +4781,7 @@ function synthesizeBranchFrames(
       const evictedCount = parseEvictedCount(m.content);
       const checkpoint = m.meta?.ashubCheckpoint ? session.store?.getEntry(m.meta.ashubCheckpoint) : undefined;
       const details = checkpoint?.type === "compaction" ? {
-        checkpointId: checkpoint.id, beforeTokens: checkpoint.tokensBefore,
+        checkpointId: checkpoint.id, compactedAt: checkpoint.timestamp, beforeTokens: checkpoint.tokensBefore,
         afterTokens: checkpoint.checkpoint?.diagnostics?.estimatedAfter,
         mode: checkpoint.checkpoint?.mode, elapsedMs: checkpoint.checkpoint?.diagnostics?.elapsedMs,
       } : {};
@@ -4699,8 +4806,11 @@ function synthesizeBranchFrames(
     }
     if (m.role === "assistant") {
       const text = extractText(m.content);
-      if (text) frames.push(sseFrame(meta("agent:response-segment"), { text }));
       const tcs = m.tool_calls;
+      // A legacy compacted branch can begin mid-turn. Its historical
+      // activity still needs a terminal, even when there was no query frame.
+      if (text || tcs?.length) turnStarted = true;
+      if (text) frames.push(sseFrame(meta("agent:response-segment"), { text, entryId: entryIds[idx] ?? undefined }));
       if (tcs && tcs.length > 0) {
         const groups = [{
           kind: "execute",
@@ -4763,6 +4873,24 @@ function inferToolExitCode(content: string): number {
   return /^Error: /.test(String(content ?? "").trimStart()) ? 1 : 0;
 }
 
+async function publishCompaction(session: Session, messages: unknown[]): Promise<void> {
+  if (session._closed) return;
+  // The compactor changes the model projection, not the visible timeline.
+  // Flush pending prose before placing the annotation so reconnect sees the
+  // same order as live clients. The journal still owns model restoration.
+  flushSegment(session);
+  const checkpoint = session.store?.getEntry(session.store.getActiveLeaf());
+  const summary = (messages[0] as AgentMessage | undefined)?.content;
+  if (checkpoint?.type !== 'compaction' || typeof summary !== 'string') return;
+  const name = 'hub:compaction-marker';
+  pushFrame(session, name, sseFrame({source: session.id, ts: Date.now(), name}, {
+    checkpointId: checkpoint.id, evictedCount: parseEvictedCount(summary),
+    beforeTokens: checkpoint.tokensBefore, afterTokens: checkpoint.checkpoint?.diagnostics?.estimatedAfter,
+    mode: checkpoint.checkpoint?.mode, elapsedMs: checkpoint.checkpoint?.diagnostics?.elapsedMs,
+  }));
+  await persistReplayFile(session.id, session.replay);
+}
+
 async function rebuildReplay(
   session: Session,
   messages: unknown[],
@@ -4775,6 +4903,7 @@ async function rebuildReplay(
   // complete current branch, and truncating it would re-introduce the
   // history loss this rebuild is meant to avoid.
   const frames = synthesizeBranchFrames(session, messages, entryIds, session.replay);
+  latestDesktopQueries.delete(session);
   session.replay = frames;
   session.segmentText = "";
   session.segmentStartedAt = undefined;
@@ -4790,7 +4919,8 @@ async function rebuildReplay(
   session._tagPending = [];
   for (const r of session.sseClients) {
     if (r.writableEnded) continue;
-    void getSseWriter(r).replay(frames.slice());
+    const window = desktopSubscribers.get(r)?.has(session.id) ? recentDesktopFrames(session, frames, true) : frames.slice();
+    void getSseWriter(r).replay(window);
   }
   // Terminal marker so clients can mount the rebuilt batch atomically.
   // Mirrors openSseMulti's replay-done: broadcast-only, never buffered or
@@ -5457,7 +5587,8 @@ function conversationAccess(sourceId: string, sessions: Map<string, Session>, pr
   projectSessionBackends?: readonly ProjectWorkerBackend[]): ConversationAccess {
   return createConversationAccess(sourceId, { sessions, projects, tasks, projectSessionBackends, tasksDirectory: path.join(SESSIONS_DIR, "collaboration"), withContextLock, submitQuery,
     publishQueue(session, name, payload) {
-      pushFrame(session, name, sseFrame({source: session.id, ts: Date.now(), name}, payload));
+      const queuedAt = name === 'agent:queued' ? (payload as QueuedMessage | undefined)?.queuedAt : undefined;
+      pushFrame(session, name, sseFrame({source: session.id, ts: queuedAt ?? Date.now(), name}, payload));
       session._onHostChange?.("queue-updated");
     },
   });

@@ -16,9 +16,10 @@ import * as activity from '/js/stream/activity.js';
 import * as thinking from '/js/stream/thinking.js';
 import * as groups from '/js/stream/tool-group.js';
 import * as replyApi from '/js/stream/reply.js';
-import {buildToolRow,renderDiffBlock,renderSubagentCancellation} from '/js/stream/renderers.js';
+import {buildToolRow,renderDiffBlock,renderSubagentCancellation,renderToolBody} from '/js/stream/renderers.js';
+import * as output from '/js/stream/live-output.js';
 import {lang} from '/js/i18n.js';
-window.fixture={activity,thinking,groups,replyApi,buildToolRow,renderDiffBlock,renderSubagentCancellation,lang};
+window.fixture={activity,thinking,groups,replyApi,output,buildToolRow,renderDiffBlock,renderSubagentCancellation,renderToolBody,lang};
 </script>`;
 app.whenReady().then(async()=>{
  server=http.createServer((req,res)=>{
@@ -87,6 +88,92 @@ app.whenReady().then(async()=>{
  })()`);
  console.log('Review checks',review);
  assert.deepEqual(review,{tasks:true,fallback:true,isolated:true,preview:true,source:true,columns:true,inert:true});
+ const live = await run(`(async()=>{
+  const {activity,thinking}=fixture, stream=document.querySelector('.session-stream');
+  const delay=ms=>new Promise(r=>setTimeout(r,ms));
+  const wait=async(predicate)=>{for(let i=0;i<60;i++){if(predicate())return true;await delay(20);}return false;};
+  const newSession=(replaying=false)=>{
+   stream.replaceChildren();
+   const s={streamEl:stream,state:{replaying},thinking:{},toolGroup:{},scroll:{stickToBottom:false}};
+   activity.resetActivity(s);return s;
+  };
+  const parser=globalThis.marked;let parses=0;
+  globalThis.marked={...parser,parse:(...args)=>{parses++;return parser.parse(...args);}};
+  try {
+   const s=newSession();
+   thinking.appendThinkingChunk(s,'**Calling F4');
+   await wait(()=>stream.querySelector('.thinking-block-inner'));
+   const box=stream.querySelector('.execution-activity'),head=box.querySelector('.execution-activity-head');
+   const inner=box.querySelector('.thinking-block-inner'),toggle=box.querySelector('.thinking-block-head');
+   thinking.appendThinkingChunk(s,' review**');await delay(130);
+   const hiddenWork=parses;
+   head.click();const first=await wait(()=>inner.querySelector('strong')?.textContent==='Calling F4 review');
+   const firstParses=parses;
+   const selection=document.getSelection(), range=document.createRange();
+   range.selectNodeContents(inner.querySelector('strong'));selection.addRange(range);
+   for(let i=0;i<60;i++)thinking.appendThinkingChunk(s,i===0?'\\n\\nBatch ':'.');
+   await delay(160);
+   const selectionKept=selection.toString()==='Calling F4 review'&&parses===firstParses;
+   selection.removeAllRanges();
+   const batch=await wait(()=>inner.textContent.includes('Batch '+'.'.repeat(59)));
+   const batchedParses=parses-firstParses;
+   toggle.click();const beforeClose=parses;
+   thinking.appendThinkingChunk(s,'\\n\\n**While folded**');await delay(130);
+   const folded=parses===beforeClose&&toggle.getAttribute('aria-expanded')==='false';
+   toggle.click();const reopened=inner.lastElementChild?.querySelector('strong')?.textContent==='While folded';
+   const settlingRange=document.createRange();settlingRange.selectNodeContents(inner.querySelector('strong'));selection.addRange(settlingRange);
+   thinking.appendThinkingChunk(s,'\\n\\n- **Final** tail');thinking.finalizeThinking(s);
+   const settledSelection=selection.toString()==='Calling F4 review'&&!inner.querySelector('li strong')&&s.thinking.block===null;
+   selection.removeAllRanges();
+   const settled=toggle.getAttribute('aria-expanded')==='true'&&await wait(()=>inner.querySelector('li strong'));
+   const replay=newSession(true);
+   thinking.appendThinkingChunk(replay,'**Arrived during replay**');
+   replay.state.replaying=false;thinking.resumeLiveThinking(replay);
+   stream.querySelector('.execution-activity-head').click();
+   const restored=await wait(()=>stream.querySelector('.thinking-block-inner strong')?.textContent==='Arrived during replay');
+   thinking.discardPendingThinking(replay);
+   const scrolling=newSession();
+   stream.style.cssText='max-height: 140px; overflow: auto';
+   const tall=document.createElement('div');tall.style.height='500px';stream.append(tall);
+   thinking.appendThinkingChunk(scrolling,'**Follow this**');
+   await wait(()=>stream.querySelector('.execution-activity-head'));
+   stream.querySelector('.execution-activity-head').click();
+   const scrollingText=stream.querySelector('.thinking-block-inner');
+   await wait(()=>scrollingText.querySelector('strong'));
+   scrolling.scroll.stickToBottom=true;stream.hidden=true;scrolling.hidden=true;
+   const more='\\n\\n'+('paragraph\\n\\n'.repeat(30));
+   const beforeHide=parses;
+   thinking.appendThinkingChunk(scrolling,more);await delay(130);
+   const skippedHidden=parses===beforeHide;
+   stream.hidden=false;scrolling.hidden=false;stream.scrollTop=stream.scrollHeight;
+   const follows=await wait(()=>scrollingText.textContent.includes('paragraph')&&stream.scrollHeight-stream.clientHeight-stream.scrollTop<2);
+   scrolling.scroll.stickToBottom=false;stream.scrollTop=10;scrollingText.scrollTop=30;
+   thinking.appendThinkingChunk(scrolling,'\\n\\n**Do not jump**');
+   const leavesReader=await wait(()=>scrollingText.textContent.includes('Do not jump')&&stream.scrollTop===10&&scrollingText.scrollTop===30);
+   const scrollingToggle=stream.querySelector('.thinking-block-head');scrollingToggle.click();
+   scrolling.scroll.stickToBottom=true;stream.scrollTop=stream.scrollHeight;
+   thinking.appendThinkingChunk(scrolling,'\\n\\n**Follow on reopen**');await delay(130);
+   scrollingToggle.click();
+   const followsOnReopen=scrollingText.textContent.includes('Follow on reopen')&&stream.scrollHeight-stream.clientHeight-stream.scrollTop<2;
+   thinking.discardPendingThinking(scrolling);stream.removeAttribute('style');
+   const long=newSession();
+   thinking.appendThinkingChunk(long,'**Long block**\\n\\n'+('line\\n'.repeat(7000)));
+   await wait(()=>stream.querySelector('.execution-activity-head'));
+   stream.querySelector('.execution-activity-head').click();
+   const largeText=stream.querySelector('.thinking-block-inner');
+   const bounded=await wait(()=>largeText.textContent.startsWith('**Long block**')&&largeText.textContent.endsWith('line\\n'));
+   thinking.appendThinkingChunk(long,'tail');
+   const appended=await wait(()=>largeText.textContent.endsWith('line\\ntail'));
+   thinking.finalizeThinking(long);
+   const formattedLarge=largeText.querySelector('strong')?.textContent==='Long block'&&largeText.textContent.includes('tail');
+   return {hiddenWork,first,selectionKept,batch,batchedParses,folded,reopened,settled,settledSelection,restored,
+    skippedHidden,follows,leavesReader,followsOnReopen,bounded,appended,formattedLarge};
+  } finally {globalThis.marked=parser;}
+ })()`);
+ assert.deepEqual(live,{hiddenWork:0,first:true,selectionKept:true,batch:true,batchedParses:1,folded:true,
+  reopened:true,settled:true,settledSelection:true,restored:true,skippedHidden:true,follows:true,leavesReader:true,
+  followsOnReopen:true,bounded:true,appended:true,formattedLarge:true});
+ console.log('PASS live Markdown: hidden work, split syntax, batching, selection, reopen, settle, replay, scroll, and large-block fallback');
  for(const theme of ['light','dark'])for(const width of [390,1040]){
   win.setContentSize(width,760);
   const result=await run(`(()=>{
@@ -131,9 +218,10 @@ app.whenReady().then(async()=>{
    const thought=document.querySelector('.thinking-block');thought.querySelector('.thinking-block-head').click();
    return {inline:head.hidden&&!group.classList.contains('collapsed'),names,
     thoughtLabel:thought.querySelector('.thinking-label').textContent,
-    overflow:document.documentElement.scrollWidth>innerWidth};
+    overflow:document.documentElement.scrollWidth>innerWidth,
+    offscreen:[...document.querySelectorAll('.live-wrap *')].filter(el=>el.getBoundingClientRect().right>innerWidth).slice(0,10).map(el=>[el.className,el.getBoundingClientRect().right])};
   })()`);
-  assert(interaction.inline&&!interaction.overflow);
+  assert(interaction.inline&&!interaction.overflow, JSON.stringify(interaction));
   assert(interaction.names.every(n=>n==='Wait for collaborators'));
   assert(!interaction.thoughtLabel.includes('Thinking'));
   const timestamp=await run(`(()=>{
@@ -205,7 +293,44 @@ app.whenReady().then(async()=>{
   assert.deepEqual(timeline,{boxes:1,collapsed:true,count:'48 次调用',label:'处理记录',files:'已更新 1 个文件',preview:5,priority:true,
    all:48,more:'查看其余 43 次调用',overflow:false,nested:false});
   await fs.promises.writeFile(path.join(process.env.ASHUB_ACTIVITY_OUTPUT||os.tmpdir(),`ashub-work-log-${theme}-${width}.png`),(await win.webContents.capturePage()).toPNG());
-  console.log('PASS activity detail layout and 31 + 17 call log',theme,width,result);
+  const outputLayout=await run(`(()=>{
+   const {activity,thinking,groups,buildToolRow,renderToolBody,output,lang}=fixture;lang.value='zh';
+   const stream=document.querySelector('.session-stream');stream.replaceChildren();
+   const s={streamEl:stream,state:{replaying:true,currentTurn:4},thinking:{},toolGroup:{},scroll:{stickToBottom:false},liveOutput:output.createLiveOutputState()};
+   activity.resetActivity(s);
+   thinking.appendThinkingChunk(s,'**核对发布记录**\\n\\n- 比较 \\x60manifest.json\\x60 的版本字段\\n- 保留原始输出\\n\\n> 仅展示已核对的信息。');
+   thinking.finalizeThinking(s);
+   const add=(id,name,detail)=>{
+    const row=buildToolRow({toolCallId:id,name,kind:'execute',rawInput:{path:detail}});
+    groups.appendToGroup(s,row);groups.bumpToolCount(s);return row;
+   };
+   const summary=add('static','conversation_wait','review-files');summary.classList.add('ok');
+   const original='**原始输出**  <notice>  logs/release.json';
+   const normal=renderToolBody([original]);summary.parentNode.append(normal);
+   const recorded=add('recorded','conversation_wait','review-layout');recorded.classList.add('ok');
+   const long='**Verbatim** '.repeat(90)+'\\n'+Array.from({length:19},(_,i)=>'Line '+(i+1)).join('\\n');
+   output.trackToolRow(s,recorded);output.appendLiveOutputChunk(s,long,'recorded');output.absorbAsToolBody(s,'recorded');
+   const completed=recorded.parentNode.querySelector('.tool-body-live');
+   const pending=add('pending','conversation_wait','review-last-check');pending.classList.add('cancelled');
+   const unfinished=Array.from({length:160},(_,i)=>'Original output '+i).join('\\n');
+   output.trackToolRow(s,pending);output.appendLiveOutputChunk(s,unfinished,'pending');output.finalizeLiveOutput(s,false);
+   const cancelled=pending.parentNode.querySelector('.tool-body-live');
+   groups.closeToolGroup(s);activity.activityEvent(s,'agent:cancelled');
+   stream.querySelector('.execution-activity-head').click();stream.querySelector('.thinking-block-head').click();
+   completed.querySelector('.tool-body-btn:not(.copy-btn)').click();
+   const text=completed.querySelector('.tool-body-text'),actions=completed.querySelector('.tool-body-actions');
+   const result={untouched:normal.querySelector('.tool-body-text').textContent===original&&!normal.querySelector('strong,notice'),
+    full:text.textContent===long&&text.scrollHeight>text.clientHeight,
+    fixedFooter:actions.getBoundingClientRect().top>=text.getBoundingClientRect().bottom&&actions.clientHeight>0,
+    bounded:cancelled.textContent===unfinished&&cancelled.scrollHeight>cancelled.clientHeight&&cancelled.clientHeight<500,
+    overflow:document.documentElement.scrollWidth>innerWidth};
+   completed.querySelector('.tool-body-btn:not(.copy-btn)').click();
+   result.compact=text.scrollHeight>text.clientHeight&&text.clientHeight<135;
+   return result;
+  })()`);
+  assert.deepEqual(outputLayout,{untouched:true,full:true,fixedFooter:true,bounded:true,overflow:false,compact:true});
+  await fs.promises.writeFile(path.join(process.env.ASHUB_ACTIVITY_OUTPUT||os.tmpdir(),`ashub-activity-detail-${theme}-${width}.png`),(await win.webContents.capturePage()).toPNG());
+  console.log('PASS activity detail, output controls and 31 + 17 call log',theme,width,result);
  }
  const replay = await run(`(async()=>{
   const {activity,groups,buildToolRow}=fixture;

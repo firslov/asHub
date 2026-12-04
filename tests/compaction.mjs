@@ -6,7 +6,7 @@ import path from 'node:path';
 import { SessionStore } from '../dist/history/session-store.js';
 import { createCapture } from '../dist/history/capture.js';
 import { createCompactionStrategy, safeCutPoints } from '../dist/history/compaction-strategy.js';
-import { estimateContextTokens, emptyMemory, parseMemory, renderMemory, summaryInput, textPage } from '../dist/history/context-memory.js';
+import { estimateContextTokens, emptyMemory, parseMemory, renderMemory, SUMMARY_LIMITS, summaryInput, textPage, validateCheckpointMemory } from '../dist/history/context-memory.js';
 import { createHistoryReader, historyTool } from '../dist/history/history-reader.js';
 import { generateSummary } from '../dist/history/summary-client.js';
 import { estimateMessagesTokens } from 'agent-sh/utils/token-estimate.js';
@@ -296,7 +296,48 @@ test('history search and pagination return bounded original text and tool argume
 test('summary input is bounded and only references supplied records',()=>{
   const entries=Array.from({length:30},(_,i)=>({type:'message',id:String(i),message:{role:'assistant',content:'x'.repeat(9000)}}));
   const input=summaryInput(entries,undefined,2500);assert(input.inputTokens<=2500);assert(input.omittedRecords>0);
-  assert.equal(parseMemory(JSON.stringify({state:{goal:[],open:[],next:[],blockers:[]},history:[{text:'claim',sourceIds:['missing']}]}),input.allowedIds),null);
+  assert.deepEqual(parseMemory(JSON.stringify({state:{goal:[],open:[],next:[],blockers:[]},history:[{text:'claim',sourceIds:['missing']}]}),input.allowedIds),{reason:'unknown-source'});
+});
+
+test('summary prompt and validation agree on shape, item limits and source references',()=>{
+  const entries=Array.from({length:7},(_,i)=>({type:'message',id:String(i),message:{role:'assistant',content:'source'}}));
+  const input=summaryInput(entries,undefined,2500), prompt=input.messages[0].content;
+  assert.match(prompt,/1–24 items total and at most 12 per array/);
+  assert.match(prompt,/1–6 source IDs, using only supplied IDs/);
+  assert.match(prompt,/UTF-16 code units: 900 per item before trimming and 8000 across all items after trimming/);
+  assert.match(prompt,/24000 code units/);
+  const item={text:'working note',sourceIds:['0']};
+  const mem=(open=[],history=[],next=[])=>({state:{...emptyMemory().state,open,next},history});
+  const parse=value=>parseMemory(JSON.stringify(value),input.allowedIds);
+  const copies=n=>Array(n).fill(item);
+  assert.deepEqual(parse(mem(copies(12),copies(12))).memory,mem(copies(12),copies(12)));
+  assert.deepEqual(parse(mem(copies(13))),{reason:'item-count'});
+  assert.deepEqual(parse(mem(copies(12),copies(12),[item])),{reason:'item-count'});
+  assert.deepEqual(parse(mem()),{reason:'empty'});
+  assert.deepEqual(parse({state:{open:[]},history:[]}),{reason:'invalid-shape'});
+  for(const bad of [{text:' '},{sourceIds:['0',null]}]) {
+    assert.deepEqual(parse(mem([{...item,...bad}])),{reason:'invalid-shape'});
+  }
+  assert.deepEqual(parse(mem([{...item,sourceIds:['0','1','2','3','4','5']}])).memory.state.open[0].sourceIds,['0','1','2','3','4','5']);
+  for(const sourceIds of [[],[...input.allowedIds]]) {
+    assert.deepEqual(parse(mem([{...item,sourceIds}])),{reason:'source-count'});
+  }
+  assert.deepEqual(parse(mem([item,{...item,sourceIds:['not-supplied']}])),{reason:'unknown-source'});
+  assert.equal(parse(mem([{...item,text:'🟡'.repeat(450)}])).memory.state.open[0].text.length,900);
+  assert.deepEqual(parse(mem([{...item,text:'🟡'.repeat(450)+'x'}])),{reason:'text-length'});
+  const long=Array(8).fill({...item,text:'x'.repeat(900)});
+  assert(parse(mem([...long,{...item,text:'x'.repeat(800)}])).memory);
+  assert.deepEqual(parse(mem([...long,{...item,text:'x'.repeat(801)}])),{reason:'text-length'});
+  const padded={...item,text:' '+ 'x'.repeat(888)+' '.repeat(11)};
+  assert.equal(parse(mem(Array(9).fill(padded))).memory.state.open[0].text.length,888);
+  assert.deepEqual(parse(mem([{...padded,text:padded.text+' '}])),{reason:'text-length'});
+  assert.deepEqual(parseMemory('```json\n'+JSON.stringify(mem([item]))+'\n```',input.allowedIds).memory,mem([item]));
+  assert.deepEqual(parseMemory('{broken',input.allowedIds),{reason:'invalid-json'});
+  const raw=JSON.stringify(mem([item])).padEnd(SUMMARY_LIMITS.maxRawText);
+  assert(parseMemory(raw,input.allowedIds).memory);
+  assert.deepEqual(parseMemory(raw+' ',input.allowedIds),{reason:'raw-length'});
+  assert.equal(validateCheckpointMemory({version:1,mode:'semantic',memory:mem()},input.allowedIds),null);
+  assert.deepEqual(validateCheckpointMemory({version:1,mode:'fallback',memory:mem()},input.allowedIds),mem());
 });
 
 test('fallback and excerpts never create lone surrogates',()=>{
@@ -408,13 +449,53 @@ test('same-length persistence mismatch is not silently compacted',async t=>{
   assert.equal(await f.run(),null);assert.equal(calls,0);assert.equal(f.fallthrough,0);
 });
 
+test('invalid summaries use one attempt, apply fallback and log only a rejection code',async t=>{
+  const {logCompaction}=await import('../dist/history/compaction-diagnostics.js');
+  for(const category of ['invalid-json','unknown-source','raw-length','token-limit','unavailable']) {
+    const f=await fixture(t),dir=path.dirname(f.file),secret='private-summary-fixture-do-not-log';
+    let calls=0;
+    f.helpers.diagnostic=event=>logCompaction(dir,'fixture',event);
+    f.helpers.summarize=async input=>{
+      calls++;
+      if(category==='invalid-json')return 'not JSON: '+secret;
+      if(category==='unknown-source')return goodSummary(input).replace(/"sourceIds":\["[^"\n]+"\]/,`"sourceIds":["${secret}"]`);
+      const client={async stream(){return (async function*(){
+        if(category==='unavailable')throw Error(secret);
+        if(category==='token-limit') {
+          // Even a syntactically valid partial reply is rejected when truncated.
+          yield {choices:[{delta:{content:goodSummary(input)},finish_reason:'length'}]};
+        } else {
+          yield {choices:[{delta:{content:secret.padEnd(SUMMARY_LIMITS.maxRawText)}}]};
+          yield {choices:[{delta:{content:'x'},finish_reason:'stop'}]};
+        }
+      })()}};
+      return generateSummary(client,input,new AbortController().signal);
+    };
+    assert(await f.run());assert.equal(calls,1);
+    assert(f.bridge.messages[0].content.includes('Fallback notes'));
+    assert(f.bridge.messages[0].content.includes('验证完成前不要停止'));
+    assert.deepEqual(new SessionStore(f.file).buildMessages(),f.bridge.messages);
+    const raw=await fs.readFile(path.join(dir,'compaction.jsonl'),'utf8');
+    assert(!raw.includes(secret));
+    const {outcome,mode,reason,summaryValidation}=JSON.parse(raw);
+    const unavailable=category==='unavailable';
+    assert.deepEqual({outcome,mode,reason,summaryValidation},{outcome:'applied',mode:'fallback',
+      reason:unavailable?'summary-unavailable':'summary-invalid',summaryValidation:unavailable?undefined:category});
+  }
+});
+
 test('diagnostics are metadata-only and failure cannot change compaction result',async t=>{
   const {logCompaction}=await import('../dist/history/compaction-diagnostics.js');
   const f=await fixture(t),logs=[];f.helpers.diagnostic=event=>{logs.push(event);throw Error('diagnostic sink unavailable')};
   assert(await f.run());assert.equal(logs[0].outcome,'applied');
   const dir=path.dirname(f.file);logCompaction(dir,'fixture',{...logs[0],prompt:'SECRET',sourceLeaf:'SECRET/FILE',reason:'SECRET ERROR',elapsedMs:Infinity});
+  logCompaction(dir,'fixture',{outcome:'applied',reason:'summary-invalid',summaryValidation:'SECRET ERROR'});
+  logCompaction(dir,'fixture',{outcome:'applied',reason:'summary-unavailable',summaryValidation:'invalid-json'});
   const raw=await fs.readFile(path.join(dir,'compaction.jsonl'),'utf8');assert(!raw.includes('SECRET'));assert(!raw.includes('Infinity'));
-  assert.equal(JSON.parse(raw).outcome,'applied');
+  const rows=raw.trim().split('\n').map(line=>JSON.parse(line));
+  assert.equal(rows[0].outcome,'applied');
+  assert.equal(rows[1].reason,'summary-invalid');assert.equal(rows[1].summaryValidation,undefined);
+  assert.equal(rows[2].reason,'summary-unavailable');assert.equal(rows[2].summaryValidation,undefined);
 });
 
 test('retained checkpoint notes survive context deletion and the next failed refresh', async t => {

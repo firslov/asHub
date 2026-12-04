@@ -23,9 +23,11 @@ export interface ResourcePlan {
     validate?(): void;
     execute(grantId?: string, context?: ResourceRequestContext): unknown | Promise<unknown>;
 }
+type ProjectProgressPlacement = { kind: 'project-progress'; projectId: string };
 export interface PluginResource {
-    remote?: { conversationId(): string | null; actions: string[] };
+    remote?: { conversationId(): string | null; actions: string[]; placement?: ProjectProgressPlacement };
     projectScoped?: true;
+    placement?: 'project-progress';
     view(context?: ResourceRequestContext): unknown | Promise<unknown>;
     onReveal?(): void;
     prepare(action: string, values: Record<string, unknown>, context?: ResourceRequestContext): ResourcePlan | Promise<ResourcePlan>;
@@ -44,6 +46,10 @@ export class PluginInteractions {
         signal: AbortSignal;
         resource: PluginResource;
     }>();
+    private projects = new Map<string, Map<string, {id: string; placement?: 'project-progress'}>>();
+    projectResources(pluginId: string) {
+        return Array.from(this.projects.get(pluginId)?.values() ?? [], descriptor => ({ ...descriptor }));
+    }
     private pending = new Map<string, {
         key: string;
         context: string;
@@ -52,7 +58,7 @@ export class PluginInteractions {
         run: (requestContext: ResourceRequestContext) => Promise<unknown>;
         result?: Promise<unknown>;
     }>();
-    constructor(private messages: ExtensionMessages, private requireActive: (pluginId: string) => void, private signal: AbortSignal, private run: <T>(pluginId: string, action: () => T | Promise<T>) => Promise<T> = async (_id, action) => action(), private background?: PluginBackground, private conversations?: ConversationEntries, private sharing?: SharedConversations) { }
+    constructor(private messages: ExtensionMessages, private requireActive: (pluginId: string) => void, private signal: AbortSignal, private run: <T>(pluginId: string, action: () => T | Promise<T>) => Promise<T> = async (_id, action) => action(), private background?: PluginBackground, private conversations?: ConversationEntries, private sharing?: SharedConversations, private projectResourcesChanged?: () => void) { }
     bind(pluginId: string, signal: AbortSignal) {
         return Object.freeze({ register: (id: string, resource: PluginResource) => {
                 signal.throwIfAborted();
@@ -62,13 +68,29 @@ export class PluginInteractions {
                 if (this.entries.has(key))
                     throw Error('Plugin resource already registered');
                 if (resource.onReveal !== undefined && typeof resource.onReveal !== 'function') throw Error('Invalid reveal hook');
+                const scoped = resource.projectScoped === true, placement = resource.placement;
+                if (placement !== undefined && (!scoped || placement !== 'project-progress')) throw Error('Invalid project resource placement');
+                if (scoped) {
+                    let descriptors = this.projects.get(pluginId);
+                    if (!descriptors) this.projects.set(pluginId, descriptors = new Map());
+                    descriptors.set(id, placement ? {id, placement} : {id});
+                }
                 const entry = { pluginId, signal, resource };
                 this.entries.set(key, entry);
-                const dispose = () => { if (this.entries.get(key) === entry)
-                    this.entries.delete(key); for (const [id, p] of this.pending)
-                    if (p.entry === entry)
-                        this.pending.delete(id); };
+                const dispose = () => {
+                    signal.removeEventListener('abort', dispose);
+                    if (this.entries.get(key) !== entry) return;
+                    this.entries.delete(key);
+                    for (const [id, p] of this.pending) if (p.entry === entry) this.pending.delete(id);
+                    if (scoped) {
+                        const descriptors = this.projects.get(pluginId)!;
+                        descriptors.delete(id);
+                        if (!descriptors.size) this.projects.delete(pluginId);
+                        this.projectResourcesChanged?.();
+                    }
+                };
                 signal.addEventListener('abort', dispose, { once: true });
+                if (scoped) this.projectResourcesChanged?.();
                 return dispose;
             } });
     }
@@ -80,7 +102,30 @@ export class PluginInteractions {
         entry.resource.onReveal?.();
         return true;
     }
-    catalog() { return [...this.entries.values()].filter(e=>!e.signal.aborted && e.resource.remote).map(e=>({pluginId:e.pluginId,resourceId:[...this.entries.entries()].find(([,v])=>v===e)![0].split('/')[1],sessionId:e.resource.remote!.conversationId()})); }
+    catalog() {
+        const catalog: {pluginId: string; resourceId: string; sessionId: string; placement?: ProjectProgressPlacement; summaryResourceId?: string}[] = [];
+        // Resource callbacks may retire or replace registrations. A replacement
+        // belongs to the next catalog read, not to this enumeration.
+        for (const [key, e] of [...this.entries]) {
+            if (e.signal.aborted || this.entries.get(key) !== e || !e.resource.remote) continue;
+            try {
+                const remote = e.resource.remote, sessionId = remote.conversationId();
+                let placement: ProjectProgressPlacement | undefined;
+                if ('placement' in remote) {
+                    const hint = remote.placement, projectId = hint?.projectId;
+                    if (hint?.kind !== 'project-progress' || typeof projectId !== 'string' || !/^[a-zA-Z0-9-]{1,100}$/.test(projectId)) continue;
+                    placement = {kind: 'project-progress', projectId};
+                }
+                if (sessionId && !e.signal.aborted && this.entries.get(key) === e) {
+                    const boards = placement ? this.projectResources(e.pluginId).filter(r => r.placement === 'project-progress') : [];
+                    // Link a read-only projection to the same plugin's unambiguous desktop board, not by a vendor ID.
+                    catalog.push({pluginId: e.pluginId, resourceId: key.slice(e.pluginId.length + 1), sessionId,
+                        ...(placement ? {placement} : {}), ...(boards.length === 1 ? {summaryResourceId:boards[0].id} : {})});
+                }
+            } catch { /* An unavailable optional panel is not a failure of other panels. */ }
+        }
+        return catalog;
+    }
     async handle(req: IncomingMessage, res: ServerResponse, read: (req: IncomingMessage) => Promise<string>) {
         const parts = (req.url ?? '').split('?')[0].split('/');
         if (parts[1] !== 'api' || parts[2] !== 'plugin-resources')

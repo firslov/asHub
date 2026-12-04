@@ -1,6 +1,7 @@
 const node = (tag, cls = '', text) => { const e = document.createElement(tag); e.className = cls; if (text !== undefined)
     e.textContent = text; return e; };
 import { lang } from '../i18n.js';
+import { selectionToolbar } from './resource-selection.js';
 const local = (zh, en) => lang.value === 'zh' ? zh : en;
 const fieldId = v => typeof v === 'string' && /^[a-z][a-zA-Z0-9-]{0,79}$/.test(v);
 let noticeSequence = 0;
@@ -38,15 +39,33 @@ export function validateResourceView(v) {
     if (v.openConversation !== undefined && (!text(v.openConversation,100) || !/^[-a-zA-Z0-9]+$/.test(v.openConversation)))
         throw Error('Invalid conversation reference');
     v.actions.forEach(action);
+    if (v.filters !== undefined) {
+        if (!Array.isArray(v.filters) || v.filters.length < 2 || v.filters.length > 4 ||
+            v.filters.some(f => !id(f?.action) || !text(f.label, 80) || !f.label.trim() || typeof f.active !== 'boolean' ||
+                !Number.isSafeInteger(f.count) || f.count < 0 || v.actions.filter(a => a.id === f.action).length > 1) ||
+            new Set(v.filters.map(f => f.action)).size !== v.filters.length || v.filters.filter(f => f.active).length !== 1)
+            throw Error('Invalid resource filters');
+    }
+    if (v.selection !== undefined && (!v.selection || !id(v.selection.action) || !v.selection.values ||
+        typeof v.selection.values !== 'object' || Array.isArray(v.selection.values) || Object.hasOwn(v.selection.values, 'keys')))
+        throw Error('Invalid record selection');
+    const selectionKeys = new Set();
     if (v.manage !== undefined && typeof v.manage !== 'boolean') throw Error('Invalid resource options');
     if (v.toggle !== undefined && (!v.toggle || !text(v.toggle.label,120) || typeof v.toggle.checked !== 'boolean' || !id(v.toggle.action) || (v.toggle.status !== undefined && !text(v.toggle.status,160))))
         throw Error('Invalid resource toggle');
     for (const r of v.rows) {
         if ((r.section !== undefined && !text(r.section, 120)) || (r.inlineActions !== undefined && typeof r.inlineActions !== 'boolean')) throw Error('Invalid row presentation');
+        if (r.selectionKey !== undefined) {
+            if (!v.selection || !text(r.selectionKey, 200) || !r.selectionKey.trim() || selectionKeys.has(r.selectionKey))
+                throw Error('Invalid or duplicate record selection key');
+            selectionKeys.add(r.selectionKey);
+        }
         if (r.qr !== undefined && !validQr(r.qr)) throw Error('Invalid QR code');
         if (r.rowId !== undefined && (!text(r.rowId, 200) || !r.rowId.trim())) throw Error('Invalid row identity');
         if (r.conversationId !== undefined && (!text(r.conversationId, 100) || !/^[-a-zA-Z0-9]+$/.test(r.conversationId)))
             throw Error('Invalid conversation reference');
+        if (r.approvalRequestId !== undefined && (!r.conversationId || !text(r.approvalRequestId, 128) || !/^[a-zA-Z0-9_-]+$/.test(r.approvalRequestId)))
+            throw Error('Invalid approval reference');
         if (!text(r.title, 200) || !text(r.detail ?? '') || !text(r.status ?? '', 300) || !Array.isArray(r.actions) || r.actions.length > 8)
             throw Error('Invalid plugin row');
         r.actions.forEach(action);
@@ -96,6 +115,7 @@ export function mountResource(container, feature, resourceId, options = {}) {
         (options.projectId ? '?projectId=' + encodeURIComponent(options.projectId) : '');
     let disposed = false, busy = false, refreshing = true, view, editing = false, epoch = 0;
     let reviewDialog = null, reviewing = false, renderedLocale, readDraft, reviewDraft, reviewOrigin;
+    let selected = null, previewDeleteCount = 0; // Local to this mounted page; never shared across projects.
     const focusKeys = new WeakMap();
     const noticeId = 'resource-toggle-status-' + (++noticeSequence);
     const restoreToggleFocus = () => queueMicrotask(() => {
@@ -147,7 +167,7 @@ export function mountResource(container, feature, resourceId, options = {}) {
             }
         }
         const revealDisplaced = wasVisible && target && !fullyVisible(target);
-        target ||= [...content.querySelectorAll(':scope > .extension-resource-actions > button')].find(usable) || content;
+        target ||= [...content.querySelectorAll(':scope > .extension-resource-actions .resource-view-filter[aria-pressed="true"], :scope > .extension-resource-actions > button')].find(usable) || content;
         if (target === content) content.tabIndex = -1;
         target.focus({ preventScroll: !revealFocus });
         if (revealDisplaced && document.activeElement === target)
@@ -184,7 +204,7 @@ export function mountResource(container, feature, resourceId, options = {}) {
     const cancelReview = () => {
         const draft = reviewDraft;
         const origin = content.contains(document.activeElement) ? reviewOrigin ?? document.activeElement : null;
-        reviewDraft = reviewOrigin = undefined;
+        reviewDraft = reviewOrigin = undefined; previewDeleteCount = 0;
         closeReview(); reviewing = false; editing = false;
         render(view, draft, origin, true);
         syncLocale();
@@ -226,7 +246,8 @@ export function mountResource(container, feature, resourceId, options = {}) {
                 target.append(details);
             }
             const actions = node('div', 'extension-resource-actions extension-resource-confirm');
-            const yes = node('button', 'p-btn-primary', local('确认', 'Confirm')), no = node('button', 'p-btn', local('取消', 'Cancel'));
+            const yes = previewDeleteCount ? node('button', 'p-btn-danger', local('确认删除', 'Delete records')) : node('button', 'p-btn-primary', local('确认', 'Confirm'));
+            const no = node('button', 'p-btn', local('取消', 'Cancel'));
             yes.type = no.type = 'button';
             // Holding Enter on the previous action must not approve its preview.
             yes.addEventListener('keydown', event => {
@@ -266,8 +287,12 @@ export function mountResource(container, feature, resourceId, options = {}) {
             return;
         const active = document.activeElement;
         const focused = content.contains(active) || reviewDialog?.contains(active);
+        const confirmation = body.confirm !== undefined && reviewing && !reviewDialog && content.contains(active)
+            ? active.closest('.extension-resource-confirm') : null;
         const origin = reviewing ? reviewOrigin : trigger ?? (focused ? active : undefined);
         const locale = lang.value;
+        const selectionSize = body.confirm ? previewDeleteCount :
+            (view?.selection && body.action === view.selection.action && Array.isArray(body.values?.keys) ? body.values.keys.length : 0);
         busy = true;
         ++epoch;
         feedback.textContent = pendingLabel || '';
@@ -277,14 +302,36 @@ export function mountResource(container, feature, resourceId, options = {}) {
         try {
             const data = await request(body, locale);
             busy = false;
+            previewDeleteCount = data.confirmation ? selectionSize : 0;
+            if (selectionSize && !data.confirmation) selected = null;
             display(data, locale, undefined, origin);
+            if (!disposed && selectionSize && body.confirm && !data.confirmation)
+                feedback.textContent = local(`已删除 ${selectionSize} 项记录`, `Deleted ${selectionSize} record${selectionSize === 1 ? '' : 's'}.`);
             if (!disposed && !data.confirmation && data.view?.openConversation && options.onComplete)
                 await options.onComplete(data.view.openConversation);
         }
         catch (e) {
             if (!disposed) {
                 feedback.textContent = e.message;
-
+                if (selectionSize) {
+                    // A stale preview or a lost confirmation response is not a
+                    // safe retry. Read the current list before choosing again.
+                    selected = null; previewDeleteCount = 0; view = undefined; reviewing = false; editing = true;
+                    reviewOrigin = reviewDraft = undefined;
+                    const reload = node('button', 'p-btn resource-selection-reload', local('返回并刷新列表', 'Back to refreshed list'));
+                    reload.type = 'button'; reload.onclick = () => void refresh(true);
+                    content.replaceChildren(reload);
+                    feedback.textContent = (body.confirm ? local('请重新读取列表，核对删除结果。', 'Reload the list to check what was deleted.') :
+                        local('请重新读取列表后再选择。', 'Reload the list before selecting again.')) + ' ' + e.message;
+                    if (focused && document.activeElement === document.body) reload.focus();
+                }
+                // Disabling the focused button can leave focus on the body.
+                // Read the failure in place rather than focusing Confirm again.
+                if (confirmation && content.contains(confirmation) && document.activeElement === document.body &&
+                    feedback.textContent && feedback.getClientRects().length) {
+                    feedback.tabIndex = -1;
+                    feedback.focus();
+                }
             }
         }
         finally {
@@ -337,13 +384,53 @@ export function mountResource(container, feature, resourceId, options = {}) {
             return;
         }
         const actions = node('div', 'extension-resource-actions');
-        for (const [index, a] of v.actions.entries()) {
-            const control = button(a);
-            if (index === 0 && v.actions.length > 1) control.classList.replace('p-btn', 'p-btn-primary');
-            actions.append(control);
+        const canSelect = options.projectId && v.selection && v.rows.some(r => r.selectionKey !== undefined);
+        const setSelecting = entering => {
+            if (disposed || busy || reviewing) return;
+            ++epoch; // Discard even a poll that started before selection began.
+            selected = entering ? new Set() : null;
+            feedback.textContent = '';
+            render(v);
+            content.querySelector(entering ? '.resource-selection-all input' : '.resource-selection-entry')?.focus({ preventScroll: true });
+        };
+        let selectionUI;
+        if (canSelect && selected) {
+            selectionUI = selectionToolbar(v, selected, { node, local, focusKeys, cancel: () => setSelecting(false),
+                submit: (body, trigger) => void send(body, undefined, trigger) });
+            content.append(selectionUI.toolbar);
+        } else {
+            const filters = v.filters ?? [];
+            if (filters.length) {
+                const group = node('div', 'resource-view-filters');
+                group.setAttribute('role', 'group'); group.setAttribute('aria-label', local('筛选记录', 'Filter records'));
+                for (const f of filters) {
+                    const a = v.actions.find(a => a.id === f.action);
+                    const control = !f.active && a ? button(a) : node('button');
+                    control.type = 'button'; control.className = 'resource-view-filter';
+                    control.setAttribute('aria-pressed', String(f.active));
+                    control.setAttribute('aria-label', local(`${f.label}，${f.count} 项`, `${f.label}, ${f.count} records`));
+                    control.disabled = !f.active && !a; control.dataset.unavailable = String(control.disabled);
+                    focusKeys.set(control, 'filter:' + f.action);
+                    control.replaceChildren(node('span', '', f.label), node('span', 'resource-view-filter-count', String(f.count)));
+                    group.append(control);
+                }
+                actions.append(group);
+            }
+            for (const [index, a] of v.actions.entries()) {
+                if (filters.some(f => f.action === a.id)) continue;
+                const control = button(a);
+                if (!filters.length && index === 0 && v.actions.length > 1) control.classList.replace('p-btn', 'p-btn-primary');
+                actions.append(control);
+            }
+            if (canSelect) {
+                const choose = node('button', 'p-btn resource-selection-entry', local('批量删除', 'Bulk delete'));
+                choose.type = 'button'; choose.title = local('选择要删除的记录', 'Select records to delete');
+                focusKeys.set(choose, 'selection:entry'); choose.onclick = () => setSelecting(true);
+                actions.append(choose);
+            }
+            if (!compact) content.append(actions);
         }
-        if (!compact) content.append(actions);
-        if (v.note)
+        if (v.note && !selectionUI)
             content.append(node('p', 'extension-text extension-resource-note', v.note));
         if (v.form) {
             const form = node('form', 'extension-resource-form'), controls = new Map(), conditions = [];
@@ -486,19 +573,29 @@ export function mountResource(container, feature, resourceId, options = {}) {
                 }
             }
             const row = node('article', 'extension-resource-row');
-            row.append(node('h3', 'extension-resource-title', r.title));
+            const heading = node('h3', 'extension-resource-title', r.title);
+            row.append(heading);
             if (r.detail)
                 row.append(node('p', 'extension-resource-detail', r.detail));
             if (r.qr)
                 row.append(renderQr(r.qr));
             if (r.status)
                 row.append(node('p', 'extension-resource-status', r.status));
+            if (selectionUI) { selectionUI.row(r, heading); sectionRows.append(row); continue; }
+            const rowTools = canSelect && r.selectionKey !== undefined ? node('div', 'resource-row-tools') : null;
             if (r.conversationId) {
-                const link = node('a', 'extension-resource-link', local('查看对话', 'Open conversation'));
+                const link = node('a', 'extension-resource-link', r.approvalRequestId ? local('查看请求', 'View request') : local('查看对话', 'Open conversation'));
                 link.href = '/' + encodeURIComponent(r.conversationId);
                 focusKeys.set(link, JSON.stringify(['conversation', r.rowId ?? [r.section, r.title], r.conversationId]));
-                if(options.openConversation) link.addEventListener('click',e=>{e.preventDefault();options.openConversation(r.conversationId);});
-                row.append(link);
+                if(options.openConversation) link.addEventListener('click',e=>{e.preventDefault();options.openConversation(r.conversationId, r.approvalRequestId);});
+                (rowTools ?? row).append(link);
+            }
+            if (rowTools) {
+                const remove = node('button', 'resource-delete-one', local('删除', 'Delete'));
+                remove.type = 'button'; remove.setAttribute('aria-label', local(`删除记录：${r.title}`, `Delete record: ${r.title}`));
+                focusKeys.set(remove, 'delete:' + r.selectionKey);
+                remove.onclick = () => void send({ action: v.selection.action, values: { ...v.selection.values, keys: [r.selectionKey] } }, undefined, remove);
+                rowTools.append(remove); row.append(rowTools);
             }
             // Reference an existing action; presentation never adds authority.
             if (r.inlineActions) {
@@ -525,7 +622,7 @@ export function mountResource(container, feature, resourceId, options = {}) {
         restoreResourceFocus(previous, revealFocus, wasVisible);
     };
     const refresh = async (forLocale = false) => {
-        if (disposed || busy || refreshing || reviewing || (!forLocale && (editing || document.hidden || container.closest('[hidden]'))))
+        if (disposed || busy || refreshing || reviewing || selected || (!forLocale && (editing || document.hidden || container.closest('[hidden]'))))
             return;
         refreshing = true;
         const locale = lang.value;

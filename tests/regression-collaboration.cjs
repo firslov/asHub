@@ -96,6 +96,42 @@ test('keyed dispatch admits one exact attempt across simultaneous calls and rest
   assert.equal(reopened.dispatchReceipt({requestKey:key}).state,'interrupted');
   finish({stopReason:'done'});await tick();
 });
+test('keyed dispatch stays in flight until every admission settles and an unreadable receipt is not absent', async t => {
+  const f = await setup(t);
+  const { dispatchId } = f.e.load('src/services/conversation-service.ts');
+  const key = 'guarded-before-admission', id = dispatchId(f.a.id, key);
+  const first = Promise.withResolvers(), second = Promise.withResolvers();
+  const ready = [first, second];
+  f.b._ensureBridge = () => ready.shift().promise;
+  const stop = new AbortController();
+  const send = signal => f.access.send(f.b.id, 'Exact text', signal, key);
+  const a = send(stop.signal), b = send();
+  assert.equal(f.tasks.isDispatching(id, f.project.id), true);
+  assert.equal(f.tasks.isDispatching(id, 'other-project'), false);
+  assert.equal(f.access.dispatchReceipt({ requestKey: key }), null);
+  stop.abort(); first.resolve();
+  await assert.rejects(a, {name:'AbortError'});
+  assert.equal(f.tasks.isDispatching(id, f.project.id), true, 'the second admission remains in flight');
+  second.resolve();const admitted = await b;await tick();
+  assert.equal(f.tasks.isDispatching(id, f.project.id), false);
+  const receipt = f.access.dispatchReceipt({ requestKey: key });
+  assert.equal(receipt.taskId, admitted.taskId);
+  assert.equal(receipt.projectId, f.project.id);assert.equal(receipt.sourceId, f.a.id);
+  const loneKey = 'cancel-during-restore', loneId = dispatchId(f.a.id, loneKey);
+  const restoring = Promise.withResolvers(), cancel = new AbortController();
+  f.b._ensureBridge = () => restoring.promise;
+  const lone = f.access.send(f.b.id, 'Cancelled before admission', cancel.signal, loneKey);
+  assert.equal(f.tasks.isDispatching(loneId, f.project.id), true);
+  cancel.abort();
+  assert.equal(f.tasks.isDispatching(loneId, f.project.id), false, 'an aborted admission need not await bridge restore');
+  restoring.resolve();await assert.rejects(lone, {name:'AbortError'});
+  assert.equal(f.access.dispatchReceipt({requestKey:loneKey}), null);
+  f.projects.update({action:'members', id:f.project.id, remove:[f.b.id]},()=>true);
+  assert.throws(()=>f.access.dispatchReceipt({requestKey:key}),/outside this project/);
+  const corruptKey = 'retained-but-unreadable', corruptId = dispatchId(f.a.id, corruptKey);
+  fs.writeFileSync(path.join(f.e.dir,'tasks',`${corruptId}.json`),'corrupt receipt');
+  assert.throws(()=>f.access.dispatchReceipt({requestKey:corruptKey}),/receipt unavailable/);
+});
 for (const queued of [false,true]) test(`collaboration preserves reply boundaries around tools (${queued?'queued':'direct'})`,async t=>{
   const f=await setup(t);let done;
   f.b.bridge.supportsQueue=true;
@@ -238,7 +274,95 @@ test('timeouts are compact, support 120 seconds without a model round trip, and 
  assert.equal(f.tasks.listeners.size,0);assert.equal(f.projects.listeners.size,0);
  f.tasks.finish(task.id,'completed');const done=await f.access.waitTasks(timeout.cursors,0);
  assert.equal(done.results[0].delivery.summary,'Verified result');
- await assert.rejects(f.access.waitTasks([{id:task.id}],120001),/waitMs/);
+ await assert.rejects(f.access.waitTasks([{id:task.id}],1200001),/waitMs/);
+});
+
+test('model wait sleeps across the old two-minute boundary and still returns on the first real event',async t=>{
+ const f=await setup(t),{conversationTools}=f.e.load('src/conversation-tools.ts');
+ const wait=conversationTools(f.access).find(t=>t.name==='conversation_wait'), task=f.tasks.create(f.a.id,f.b.id,'work','work');
+ f.tasks.start(task.id);const start=task.createdAt;
+ let resumed=false;
+ const pending=wait.execute({targets:[{id:task.id}]}).then(r=>{resumed=true;return JSON.parse(r.content);});
+ await tick(); assert.equal([...f.e.timers.values()].some(t=>t.ms===120000),false);
+ const deadlines=[...f.e.timers.values()].filter(t=>t.ms===600000);assert.equal(deadlines.length,1);
+ f.e.clock(start+120001);await tick();assert.equal(resumed,false);
+ f.tasks.finish(task.id,'completed');assert.equal((await pending).reason,'changed');
+ const again=f.tasks.create(f.a.id,f.b.id,'work again','work again');f.tasks.start(again.id);
+ const expired=wait.execute({targets:[{id:again.id}]});
+ assert.deepEqual([...f.e.timers.values()].filter(t=>t.ms===600000).length,1);
+ [...f.e.timers.values()].find(t=>t.ms===600000).fn();
+ assert.equal(JSON.parse((await expired).content).reason,'timeout');
+ assert.equal(f.tasks.listeners.size,0);assert.equal(f.projects.listeners.size,0);
+});
+
+test('one bounded wave wait replaces multiple progress round trips without hiding exceptions or a partial deadline',async t=>{
+ const f=await setup(t);
+ const make=()=>f.tasks.create(f.a.id,f.b.id,'wave fixture','wave fixture');
+ const succeed=async task=>{
+   f.tasks.start(task.id); await f.b.bridge.opts.conversationAccess.deliver(task.id,delivery());
+   f.tasks.finish(task.id,'completed');
+ };
+ const wave=Array.from({length:4},make), targets=wave.map(t=>({id:t.id}));
+ let wakes=0;
+ const merged=f.access.waitTasks(targets,1200000,undefined,undefined,'all').then(r=>{wakes++;return r;});
+ assert([...f.e.timers.values()].some(t=>t.ms===1200000));
+ let oldTargets=targets, oldWakeCount=0;
+ for(const [index,task] of wave.entries()) {
+   const eager=f.access.waitTasks(oldTargets,600000).then(r=>{oldWakeCount++;return r;});
+   await succeed(task);
+   const delivered=await eager;
+   assert.equal(delivered.results[0].id,task.id);
+   oldTargets=delivered.cursors;
+   if(index<wave.length-1)assert.equal(wakes,0);
+ }
+ assert.equal(oldWakeCount,4);assert.equal((await merged).results.length,4);assert.equal(wakes,1);
+ const head=make(), tail=make();
+ const partial=f.access.waitTasks([{id:head.id},{id:tail.id}],31000,undefined,undefined,'all');
+ await succeed(head); [...f.e.timers.values()].find(t=>t.ms===31000).fn();
+ const result=await partial;
+ assert.equal(result.deadlineReached,true);assert.equal(result.results[0].id,head.id);assert.equal(result.statuses[1].state,'queued');
+ const interrupted=f.access.waitTasks(result.cursors,600000,undefined,undefined,'all');
+ f.tasks.finish(tail.id,'failed','fixture');
+ assert.deepEqual(Array.from((await interrupted).results,r=>r.id),[tail.id]);
+ const withoutDelivery=make(), stillQueued=make();
+ const missing=f.access.waitTasks([{id:withoutDelivery.id},{id:stillQueued.id}],600000,undefined,undefined,'all');
+ f.tasks.finish(withoutDelivery.id,'completed');
+ assert.equal((await missing).results[0].delivery,null);
+ const large={summary:'x'.repeat(2000),artifacts:Array.from({length:8},(_,i)=>({label:String(i),path:'y'.repeat(1000)})),unresolved:[]};
+ const earlier=Array.from({length:4},make), issue=make();
+ const blocked=f.access.waitTasks([...earlier,issue,stillQueued].map(t=>({id:t.id})),600000,undefined,undefined,'all');
+ for(const t of earlier){f.tasks.start(t.id);f.tasks.deliver(t.id,f.b.id,large);f.tasks.finish(t.id,'completed');}
+ f.tasks.start(issue.id);f.tasks.deliver(issue.id,f.b.id,{...delivery(),unresolved:['A decision is required']});
+ f.tasks.finish(issue.id,'completed');
+ const blockedResult=await blocked;
+ assert.equal(blockedResult.results[0].id,issue.id);
+ assert.equal(blockedResult.hasMore,true);
+ const deferred=await f.access.waitTasks(blockedResult.cursors,0,undefined,undefined,'all');
+ assert.equal(blockedResult.results.length+deferred.results.length,5);
+ assert(!deferred.results.some(r=>r.id===issue.id));
+ await assert.rejects(f.access.waitTasks([{id:stillQueued.id}],0,undefined,undefined,'invalid'),/until/);
+ assert.equal(f.tasks.listeners.size,0);assert.equal(f.projects.listeners.size,0);
+});
+
+test('assignment receipts require the exact active recipient and do not expose message text',async t=>{
+ const f=await setup(t), key='assignment-fixture';let finish;
+ f.b.bridge.submit=()=>new Promise(resolve=>{finish=resolve;});
+ const {taskId}=await f.access.send(f.b.id,'Private assignment contents',undefined,key);
+ const member=f.b.bridge.opts.conversationAccess;
+ const receipt=member.assignmentReceipt(taskId);
+ assert.equal(receipt.requestKey,key);assert.equal(receipt.projectId,f.project.id);
+ assert.equal(receipt.state,'running');assert.equal(receipt.recipientId,f.b.id);
+ assert(!JSON.stringify(receipt).includes('Private assignment contents'));
+ assert.throws(()=>f.access.assignmentReceipt(taskId),/active assignment/);
+ assert.throws(()=>member.dispatchReceipt({taskId}),/sender/);
+ const queued=f.tasks.create(f.a.id,f.b.id,'queued fixture','queued fixture');
+ assert.throws(()=>member.assignmentReceipt(queued.id),/active assignment/);
+ const cancel=new AbortController();cancel.abort();assert.throws(()=>member.assignmentReceipt(taskId,cancel.signal));
+ f.projects.update({action:'members',id:f.project.id,remove:[f.b.id]},()=>true);
+ assert.throws(()=>member.assignmentReceipt(taskId),/outside this project/);
+ f.projects.update({action:'members',id:f.project.id,add:[f.b.id]},()=>true);
+ finish({stopReason:'done'}); await tick();
+ assert.throws(()=>member.assignmentReceipt(taskId),/active assignment/);
 });
 
 test('wait cancels promptly on abort, membership changes, source closure and shutdown without leaks',async t=>{
@@ -336,7 +460,7 @@ test('new generic tools forward cancellation, use concise wait by default, and e
  const wait=tools.find(t=>t.name==='conversation_wait'),deliver=tools.find(t=>t.name==='conversation_deliver'),controller=new AbortController();
  assert(wait.readOnly);assert.equal(deliver.readOnly,false);
  assert.equal((await wait.execute({targets:[{id:'test'}]},null,{signal:controller.signal})).isError,false);
- assert.equal(calls[0][1],120000);assert.equal(calls[0][2],controller.signal);
+ assert.equal(calls[0][1],600000);assert.equal(calls[0][2],controller.signal);
  const value=delivery();assert.equal((await deliver.execute({id:'test',...value},null,{signal:controller.signal})).isError,false);
  assert.deepEqual(plain(calls[1][1]),value);assert.equal(calls[1][2],controller.signal);
  controller.abort();assert((await wait.execute({targets:[{id:'test'}]},null,{signal:controller.signal})).isError);
@@ -763,7 +887,7 @@ test('idle-to-busy race queues a single notification and consumes the matching q
 
 test('a blocker wakes a coordinator waiting for another task without acknowledging that task',async t=>{
  const f=await notificationFixture(t),other=f.tasks.create(f.a.id,f.b.id,'Future task','Future task');
- const pending=f.access.waitTasks([{id:other.id}],120000);await tick();
+ const pending=f.access.waitTasks([{id:other.id}],600000);await tick();
  await f.child.signal(f.id,'blocker-001','Requires decision');const result=await pending;
  assert.equal(result.reason,'attention');assert.equal(result.attention[0].taskId,f.id);assert.equal(result.cursors.length,1);assert.equal(result.cursors[0].id,other.id);assert.equal(result.results.length,0);
 });

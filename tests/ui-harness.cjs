@@ -41,6 +41,7 @@ function ui() {
   '../vendor/signals-core.js':{signal,computed:f=>({peek:f,get value(){return f();}}),effect:f=>{effects.push(f);f();},untracked:f=>f()},
  };
  const e=env({modules,globals:{AsHubComposerMedia:{mount:()=>({refresh:async()=>{},cancel(){},dispose(){}})},...featureState,agentInfo,_renderedProvider:'',document:doc,window:win,requestAnimationFrame:f=>f(),Event:class{constructor(type){this.type=type;}},fetch:async(url,opts)=>{calls.push({url,opts});return {ok:true,json:async()=>({id:'image-id'})}},location:{pathname:'/',origin:'http://localhost'},localStorage:{getItem:()=>null},sessionStorage:{getItem:()=>null},customElements:{whenDefined:()=>new Promise(()=>{})},history:{pushState(){},replaceState(){}},queueMicrotask:queueMicrotask}});
+ e.load('web/js/conversation-presentation.js');
  const composer=()=>e.load('web/js/composer.js','export const audit={doSubmit,updateSendBtn,setImages:v=>{attachedImages=v;imageDrafts.set(currentSessionId(),v)},getImages:()=>attachedImages};').audit;
  return {e,doc,ids,active,calls,toasts,boxes,modules,composer,setFeatureEnabled};
 }

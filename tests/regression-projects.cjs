@@ -90,7 +90,12 @@ test('delivery returns before recipient completes and uses normal replay and que
   b.bridge.submit = text => {received=text; return new Promise(resolve=>finish=resolve);};
   const receipt = await access.send(b.id,'Please review the plan');
   assert.equal(receipt.ok,true); assert.equal(receipt.queued,false); assert.equal(b.isProcessing,true);
-  assert.match(received,/not new user authorization/); assert.match(received,/Please review/);
+  // Keep generated-history detection and the original body; distinguish an assignment
+  // from FYI without claiming that a peer granted permissions or bypassed approvals.
+  assert(received.startsWith('[Cross-conversation message / 来自其他对话的消息]\nTask: '+receipt.taskId+'\n'));
+  assert.match(received,/not new user authorization/); assert.match(received,/within your existing role and authorization/);
+  assert.match(received,/已有职责和授权范围/); assert.match(received,/原有审批/);
+  assert.match(received,/Do not automatically reply/); assert(received.endsWith('\n\nPlease review the plan'));
   assert(b.replay.some(frame=>frame.includes('Please review')));
   b.bridge.isProcessing = () => true;
   await assert.rejects(access.send(b.id,'busy'),/already in progress/);

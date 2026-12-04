@@ -92,7 +92,7 @@ test(
       list: () => [{ id: "p", name: "demo", sessionIds: [...sessions.keys()] }],
     };
     let sent = 0;
-    const access = createConversationAccess("lead", {
+    const makeAccess = actor => createConversationAccess(actor, {
       sessions,
       projects,
       tasks,
@@ -103,6 +103,7 @@ test(
         return { accepted: true };
       },
     });
+    const access = makeAccess('lead');
     const file = path.join(dir, "settings.json"),
       dest = path.join(dir, "extensions", "ashub-project-management");
     fs.mkdirSync(dest, { recursive: true });
@@ -110,6 +111,8 @@ test(
     for (const name of [
       "index.mjs",
       "work.mjs",
+      "iteration.mjs",
+      "results.mjs",
       "continuation.mjs",
       "package.json",
       "ashub-plugin.json",
@@ -119,14 +122,15 @@ test(
         path.join(dest, name),
       );
     const runtimes = [];
-    async function open() {
+    async function open(actor='lead') {
+      const access=makeAccess(actor);
       const core = createCore({ provider: "fixture", model: "demo" }),
         ctx = core.extensionContext({ quit() {} });
       preparePluginRegistrations(ctx);
       activateAgent(ctx);
       preparePluginRegistrations(ctx);
       core.handlers.define("ashub:catalog", () => ({
-        currentId: "lead",
+        currentId: actor,
         currentProjectId: "p",
         conversations: [...sessions.keys()].map((id) => ({
           id,
@@ -142,6 +146,7 @@ test(
       core.handlers.define("ashub:collaboration:dispatch-receipt", (p) =>
         access.dispatchReceipt(p, p.signal),
       );
+      core.handlers.define('ashub:collaboration:assignment', p=>access.assignmentReceipt(p.taskId,p.signal));
       core.handlers.define("ashub:collaboration:deliver", () => {});
       for (const tool of conversationTools(access))
         ctx.agent.registerTool(tool);
@@ -209,11 +214,8 @@ test(
       tasks.finish(taskId, "completed");
       runtimes.pop()();
       const fresh = await open();
-      assert.equal(
-        (await fresh("project_work_status", base)).host.result.delivery
-          .artifacts[0].path,
-        "output.md",
-      );
+      const checked = (await fresh('project_work_status',base)).host;
+      assert.equal(checked.result.delivery.artifacts[0].path,'output.md');
       assert.equal(
         (
           await fresh("project_work_review", {
@@ -221,11 +223,17 @@ test(
             attempt: b.attempt,
             taskId,
             decision: "accepted",
-            reason: "Checked output.md",
+            reason: "Checked output.md", taskRevision:checked.status.revision,
+            result: {key:'build-tests',version:'commit-fixture',evidence:'output.md#verified',replaces:null},
           })
-        ).steps[0].state,
+        ).decision,
         "accepted",
       );
+      const indexed = await fresh('project_work_result',{key:'build-tests',version:'commit-fixture'});
+      assert.equal(indexed.source.taskId,taskId);
+      assert.equal(indexed.conclusion,'Checked output.md');
+      assert.equal(indexed.evidence,'output.md#verified');
+      assert.equal((await (await open('member'))('project_work_result',{key:'build-tests'})).state,'not_found');
       assert.equal(sent, 1);
       await fresh("project_work_plan", {
         work: "recover", goal: "recover missed event",
@@ -269,6 +277,19 @@ test(
       const duplicate = await fresh("project_work_dispatch", oneCall);
       assert.equal(duplicate.taskId, oneReceipt.taskId);
       assert.equal(sent, 4);
+      // Real registered kernel tool (not a direct call to the validator). The
+      // host never sees a malformed structured delivery, including on restart.
+      await fresh('project_work_plan',{work:'wire',goal:'wire check',steps:[{id:'a',member:'member',output:'fixture observation',criteria:[{initialState:'ready',action:'observe',expected:'report'}]}]});
+      const {taskId:wire}=await fresh('project_work_dispatch',{work:'wire',step:'a'});
+      const recipient=await open('member'),pack=summary=>({id:wire,summary,artifacts:[],unresolved:[]});
+      await assert.rejects(recipient('conversation_deliver',pack('plain')),/尚未提交.*JSON/);
+      assert.equal(tasks.get(wire).delivery,undefined);
+      const summary=JSON.stringify({checks:[{criterion:1,observation:'incomplete input',outcome:'unverified',evidence:''}]});
+      assert.equal((await recipient('conversation_deliver',pack(summary))).submitted,true);
+      assert.equal(tasks.get(wire).delivery.summary,summary);tasks.finish(wire,'completed');
+      const standalone=await access.send('member','independent plain text');
+      const plain=await recipient('conversation_deliver',{...pack('free-form report'),id:standalone.taskId});
+      assert.equal(plain.submitted,true);
     } finally {
       for (const stop of runtimes) stop();
       fs.rmSync(dir, { recursive: true, force: true });

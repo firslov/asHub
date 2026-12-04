@@ -33,7 +33,7 @@ export async function notifyTaskSource(coordinator: Session, store: Collaboratio
     const notice: TaskSignal = {requestKey,message,text,queueId,mode:busy?'steer':'turn',state:'pending',createdAt:Date.now()};
     store.prepareSignal(id,notice); // Durable before a potentially ambiguous side effect.
     if (!busy) { dispatch=notice; return null; }
-    const item = {id:queueId,query:text,delivery:'steer' as const};
+    const item = {id:queueId,query:text,delivery:'steer' as const,queuedAt:notice.createdAt};
     (coordinator.queuedItems ??= new Map()).set(queueId,item);(coordinator.queuedQueries ??= []).push(text);
     let accepted;
     try { accepted=coordinator.bridge.steer!(text,queueId); }

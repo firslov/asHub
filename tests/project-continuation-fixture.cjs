@@ -7,7 +7,7 @@ async function setup() {
  process.env.AGENT_SH_HOME=e.dir;
  let collaboration;const original=e.load('src/collaboration.ts');modules['./collaboration.js']={...original,CollaborationTasks:class extends original.CollaborationTasks {constructor(...args){super(...args);collaboration=this;}}};
  modules['./extensions/installed.js']=await import('../dist/extensions/installed.js');
- const dir=path.join(e.dir,'extensions','project-management');fs.mkdirSync(path.dirname(dir),{recursive:true});fs.cpSync(path.join(root,'examples/extensions/project-management'),dir,{recursive:true});
+ const dir=path.join(e.dir,'extensions','project-management');require('./project-package-fixture.cjs').installProjectFixture(dir);
  const instances=[],opts={host:'127.0.0.1',port:0,webRoot:path.join(root,'web'),makeBridge:o=>{const b=new Bridge(o);b.submit=q=>{b.messages.push({role:'user',content:q});return new Promise(r=>b.finish=()=>r({stopReason:'done'}));};instances.push(b);return b;}};
  const hub=e.hub().startHub(opts);if(!hub.server.listening)await once(hub.server,'listening');
  const base='http://127.0.0.1:'+hub.server.address().port;

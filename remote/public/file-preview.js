@@ -4,11 +4,15 @@
   const renderers = new Map();
   let active = null;
   const words = {
-    zh: { close:'返回对话', loading:'正在读取文件…', open:'默认应用打开', reveal:'在文件夹中显示', download:'下载副本', share:'存储或分享', unsupported:'此格式暂不支持应用内预览', large:'文件较大，请使用默认应用打开或下载', error:'文件无法读取，可能已移动、连接中断或不在共享目录内', changed:'文件已更新，请关闭后重新打开', zoomIn:'放大', zoomOut:'缩小', fit:'适应窗口', copy:'复制全文', copied:'已复制', source:'查看原文', reading:'阅读视图', search:'查找内容', prev:'上一页', next:'下一页', invalid:'无法预览此文件，请使用默认应用打开或下载' },
-    en: { close:'Back to conversation', loading:'Loading file…', open:'Open with default app', reveal:'Show in folder', download:'Download a copy', share:'Save or share', unsupported:'Preview is not available for this format', large:'This file is large. Open it in an app or download it', error:'File unavailable. Check the connection, path and shared directory', changed:'File changed. Close and reopen the preview', zoomIn:'Zoom in', zoomOut:'Zoom out', fit:'Fit to window', copy:'Copy text', copied:'Copied', source:'View source', reading:'Reading view', search:'Find in text', prev:'Previous page', next:'Next page', invalid:'Unable to preview this file. Open it in an app or download it' }
+    zh: { close:'返回对话', loading:'正在读取文件…', open:'默认应用打开', reveal:'在文件夹中显示', download:'下载副本', share:'存储或分享', offline:'文件传输中断，请检查连接后重新打开预览', unsupported:'此格式暂不支持应用内预览', large:'文件较大，无法直接预览，可下载原文件。', error:'文件无法读取，可能已移动、连接中断或不在共享目录内', changed:'文件已更新，请关闭后重新打开', zoomIn:'放大', zoomOut:'缩小', fit:'适应窗口', copy:'复制全文', copied:'已复制', source:'查看原文', reading:'阅读视图', htmlSource:'查看源码', webPreview:'网页预览', htmlHint:'静态预览 · 不运行脚本或加载外部资源', htmlEmpty:'没有可显示的静态内容，可切换到源码查看。', htmlComplex:'页面结构过于复杂，可查看源码或下载原文件。', search:'查找内容', prev:'上一页', next:'下一页', invalid:'无法预览此文件，可下载原文件。' },
+    en: { close:'Back to conversation', loading:'Loading file…', open:'Open with default app', reveal:'Show in folder', download:'Download a copy', share:'Save or share', offline:'File transfer interrupted. Check your connection and reopen the preview.', unsupported:'Preview is not available for this format', large:'This file is too large to preview. You can download the original.', error:'File unavailable. Check the connection, path and shared directory', changed:'File changed. Close and reopen the preview', zoomIn:'Zoom in', zoomOut:'Zoom out', fit:'Fit to window', copy:'Copy text', copied:'Copied', source:'View source', reading:'Reading view', htmlSource:'View source', webPreview:'Page preview', htmlHint:'Static preview · No scripts or external resources', htmlEmpty:'No static content to display. Switch to the source to inspect this file.', htmlComplex:'This page is too complex to preview. View the source or download a copy.', search:'Find in text', prev:'Previous page', next:'Next page', invalid:'Unable to preview this file. You can download the original.' }
   };
   const element = (tag, cls, text) => { const e = document.createElement(tag); e.className = cls || ''; if (text !== undefined) e.textContent = text; return e; };
-  function close() { active?.close(); }
+  function close() {
+    const wasOpen = active?.dialog.open === true;
+    active?.close();
+    return wasOpen;
+  }
   async function read(response, limit, signal) {
     const reader = response.body.getReader(), parts = []; let size = 0;
     try {
@@ -61,18 +65,32 @@
     // Keep conversation-level shortcuts outside the modal. Native Escape,
     // focus traversal and copying still retain their browser defaults.
     dialog.addEventListener('keydown', e => e.stopPropagation());
+    // With no focused control, even a modal may send keydown to the page
+    // itself. Guard only that fallback; a newer dialog owns its own shortcuts.
+    const outsideKey = e => {
+      if (dialog.open && (e.target === document.body || e.target === document.documentElement || e.target === document || e.target === window)) e.stopPropagation();
+    };
+    window.addEventListener('keydown', outsideKey, true);
+    cleanups.push(() => window.removeEventListener('keydown', outsideKey, true));
     const button = (parent, label, fn) => {
       const b = element('button', '', label); b.type = 'button'; b.title = label;
       b.addEventListener('click', async () => {
         if (!current()) { close(); return; }
-        b.disabled = true;
-        try { await fn(); } catch (e) { if (current() && e.name !== 'RenderingCancelledException') { status.hidden = false; status.textContent = e.message || w.error; } }
-        finally { if (alive) b.disabled = false; }
+        try {
+          const result = fn();
+          // Synchronous actions need no busy state. Even a brief disable
+          // blurs a focused button in Chromium.
+          if (typeof result?.then === 'function') {
+            b.disabled = true;
+            try { await result; } finally { if (alive) b.disabled = false; }
+          }
+        } catch (e) { if (current() && e.name !== 'RenderingCancelledException') { status.hidden = false; status.textContent = e.message || w.error; } }
       }); parent.append(b); return b;
     };
     const back = button(actions, w.close, () => close()); back.className = 'artifact-preview-back';
     dialog.showModal(); back.focus();
     const timer = setTimeout(() => controller.abort(), 120000); cleanups.push(() => clearTimeout(timer));
+    let reading = true;
     try {
       const url = new URL(options.url, location.href);
       if (url.origin !== location.origin || !['http:', 'https:'].includes(url.protocol)) throw Error(w.error);
@@ -84,7 +102,15 @@
       meta.textContent = size < 1024 ? `${size} B` : size < 1048576 ? `${(size/1024).toFixed(1)} KB` : `${(size/1048576).toFixed(1)} MB`;
       const version = head.headers.get('x-artifact-version'); if (version) url.searchParams.set('version', version);
       if (options.nativeAction) {
-        button(actions, w.open, () => options.nativeAction('open'));
+        // The desktop host owns the OS association policy. Do not delay reading
+        // or offer an action the host rejects; a stale response cannot alter a new preview.
+        if (options.canOpenNative && !/\.html?$/i.test(options.name)) {
+          const nativeOpen = button(actions, w.open, () => options.nativeAction('open'));
+          nativeOpen.hidden = true;
+          Promise.resolve().then(options.canOpenNative).then(allowed => {
+            if (current() && allowed === true) nativeOpen.hidden = false;
+          }).catch(() => {}); // Older/unavailable hosts still support reveal and download.
+        }
         button(actions, w.reveal, () => options.nativeAction('reveal'));
       }
       button(actions, w.download, () => {
@@ -98,11 +124,16 @@
       const response = await fetch(url, init); check(response);
       const blob = await read(response, renderer.limit, controller.signal); if (!current()) return;
       if (blob.size !== size) throw Error(w.changed);
-      status.hidden = true;
+      reading = false; status.hidden = true;
       await renderer.render({blob, name:options.name, body, toolbar, w, button, element, current, signal:controller.signal,
         cleanup:fn => { if (alive) cleanups.push(fn); else fn(); }, pdfBase:options.pdfBase});
-    } catch (e) { if (current()) { status.hidden = false; status.textContent = e.message === 'too-large' ? w.large : e.name === 'AbortError' ? w.error : e.message || w.invalid; } }
-    finally { clearTimeout(timer); }
+    } catch (e) {
+      if (current()) {
+        const disconnected = reading && (e.name === 'TypeError' || e.name === 'NetworkError');
+        status.hidden = false;
+        status.textContent = e.message === 'too-large' ? w.large : disconnected ? w.offline : e.name === 'AbortError' ? w.error : e.message || w.invalid;
+      }
+    } finally { clearTimeout(timer); }
   }
   globalThis.AsHubFilePreview = {
     open, close,

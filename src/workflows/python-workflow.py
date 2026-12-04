@@ -16,6 +16,9 @@ INPUT = 2 * 1024
 TASK = 4 * 1024
 CALLS = 8
 BATCH = 3
+PACKET = 64 * 1024
+PACKET_CHUNK = 12 * 1024
+PACKET_RESULT = 2048
 
 
 def contain():
@@ -70,13 +73,16 @@ def worker():
         if len(line) > FRAME or not line.endswith(b"\n"):
             raise ValueError("Invalid Python workflow frame")
         msg = json.loads(line.decode("utf-8"))
-        if not isinstance(msg, dict) or msg.keys() != {"kind", *fields} or msg["kind"] != kind:
+        keys = {"kind", *fields}
+        if isinstance(msg, dict) and kind == "start" and "packetBytes" in msg:
+            keys.add("packetBytes")
+        if not isinstance(msg, dict) or msg.keys() != keys or msg["kind"] != kind:
             raise ValueError("Unexpected Python workflow frame")
         return msg
 
-    def send(msg):
+    def send(msg, limit=FRAME):
         line = (json.dumps(msg, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n").encode("utf-8")
-        if len(line) > FRAME:
+        if len(line) > limit:
             raise ValueError("Oversized Python workflow frame")
         writer.write(line)
         writer.flush()
@@ -88,9 +94,24 @@ def worker():
     if not 0 < len(source) <= SOURCE or not text(start["input"], INPUT):
         raise ValueError("Invalid Python workflow input")
 
+    packet = None
+    if "packetBytes" in start:
+        size = start["packetBytes"]
+        if type(size) is not int or not 0 <= size <= PACKET:
+            raise ValueError("Invalid packet length")
+        data = bytearray()
+        while len(data) < size:
+            chunk = base64.b64decode(receive("packet", "data")["data"], validate=True)
+            if len(chunk) != min(PACKET_CHUNK, size - len(data)):
+                raise ValueError("Invalid packet chunk")
+            data.extend(chunk)
+        packet = data.decode("utf-8")
+
     calls = 0
 
     def entry(call_id, role, task):
+        if packet is not None:
+            raise ValueError("Role calls are unavailable in packet mode")
         if (call_id > CALLS or not isinstance(role, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,47}", role)
                 or not text(task, TASK) or not task.strip()):
             raise ValueError("Invalid Python workflow call")
@@ -140,8 +161,10 @@ def worker():
         if not callable(main):
             send({"kind": "setup_error", "code": "missing_main"})
             return
-        result = main(start["input"])
-    send({"kind": "done", "result": result})
+        result = main(start["input"]) if packet is None else main(start["input"], packet)
+    # Count the compact UTF-8 JSON value only, excluding the fixed envelope.
+    limit = FRAME if packet is None else PACKET_RESULT + len(b'{"kind":"done","result":}\n')
+    send({"kind": "done", "result": result}, limit)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 #projects {
   --project-action-size: 26px;
+  container:project-list / inline-size;
   flex:1; min-height:0; overflow-y:auto; overflow-x:hidden; overflow-anchor:none;
   padding:2px var(--space-2) 20px;
 }
@@ -22,6 +23,7 @@
   background:transparent; color:var(--text); font:inherit; font-size:var(--fs-sm); line-height:1.4;
   text-align:start; cursor:pointer; transition:background var(--dur-fast), color var(--dur-fast);
 }
+.project-labels { display:contents; }
 .project-toggle:hover { background:var(--bg3); }
 .project-toggle[aria-current="true"] { color:var(--accent-dim); }
 .project-toggle[aria-current="true"][aria-expanded="false"] { background:var(--accent-soft); }
@@ -230,13 +232,18 @@
   .project-heading.has-workflows > .project-toggle { column-gap:1px; padding-inline:3px 1px; }
   .project-details { margin-inline-start:9px; padding-inline-start:4px; }
 }
-/* At the minimum sidebar width, reclaim space from gaps and indentation
-   rather than from action targets when the scrollbar consumes layout width. */
 @container (max-width: 160px) {
   #projects { padding-inline:2px; }
-  .project-toggle { gap:1px; padding-inline:1px; }
-  .project-details { margin-inline-start:6px; padding-inline-start:2px; }
-  .project-chat { gap:5px; padding-inline:5px; }
+}
+/* Use the list's usable width, excluding its scrollbar. Let a count wrap only
+   when it would squeeze the name; never shrink the menu or workflow button. */
+@container project-list (max-width: 156px) {
+  .project-toggle { grid-template-columns:12px minmax(0,1fr) 12px; gap:1px; }
+  .project-toggle, .project-heading.has-workflows > .project-toggle { padding-inline:0; }
+  .project-labels { display:flex; flex-wrap:wrap; align-items:center; min-width:0; column-gap:inherit; }
+  .project-labels .project-name { flex:1 0 min(46px,100%); }
+  .project-details { margin-inline-start:5px; padding-inline-start:2px; }
+  .project-chat { gap:2px; padding-inline:2px; }
 }
 @media (pointer:coarse) {
   #projects { --project-action-size:36px; --project-workflow-size:44px; }

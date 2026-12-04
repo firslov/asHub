@@ -205,7 +205,9 @@ function buildGroup(p) {
   const caret = el("span", "project-caret"), name = el("span", "project-name"), count = el("span", "project-count"), summary = el("span", "project-summary");
   caret.innerHTML = projectCaretIcon;
   summary.setAttribute("aria-hidden", "true");
-  toggle.append(caret, name, count, summary);
+  const labels = el('span', 'project-labels');
+  labels.append(name, count);
+  toggle.append(caret, labels, summary);
   const view = { block, heading, toggle, name, count, summary, p, members: new Map() };
   view.menu = projectMenu(() => view.p);
   view.menu.panel.className += " project-group-actions";

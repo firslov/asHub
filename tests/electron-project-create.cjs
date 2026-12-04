@@ -12,6 +12,7 @@ app.whenReady().then(async () => {
  const sessions = [{ instanceId:'fixture',title:'资料整理',kind:'agent',cwd:'/workspace/research',model:'gpt-6-astra',thinkingLevel:'high' }];
  const projects = [{ id:'project',name:'论文审阅',cwd:'/workspace/research',sessionIds:['fixture'] }];
  let policy={proxyEnabled:true,sessions:{}};
+ let workflowFeature = null;
  const submissions = []; let deletes=0, failDelete=true; let pinned=[];
  let archived = [{id:'a9ab01',title:'历史草稿',cwd:'/archive/papers'}, {id:'a9ab02',title:'项目旧记录',cwd:'/archive/projects'}];
  let holdArchive = false, releaseArchive, rejectRestore = true, restoreCalls = 0;
@@ -19,6 +20,7 @@ app.whenReady().then(async () => {
   server=http.createServer(async(req,res)=>{
    const json = value => {res.setHeader('Content-Type','application/json');res.end(JSON.stringify(value));};
    if(req.url==='/fixture/' && req.method==='DELETE'){deletes++;if(failDelete){res.statusCode=500;return json({error:'delete failed'});}await new Promise(r=>setTimeout(r,60));sessions.splice(0,1);return json({ok:true});}
+   if(req.url==='/api/extensions' && workflowFeature)return json({version:1,features:[workflowFeature]});
    if(req.url==='/api/sessions/pinned')return json({pinned});
    if(req.url==='/api/models')return json({providers:[{name:'codex',models:[{id:'gpt-6-astra',thinkingLevels:['low','high','max']},{id:'plain',thinkingLevels:[]}]}]});
    if(req.url==='/fixture/title') {let raw='';for await(const c of req)raw+=c;sessions[0].title=JSON.parse(raw).title;return json({ok:true,title:sessions[0].title});}
@@ -391,36 +393,47 @@ app.whenReady().then(async () => {
     // --sidebar-w is the target, not the current width while the app grid animates.
     await wait(`Math.abs(document.querySelector('.sidebar').getBoundingClientRect().width - ${width}) < 0.05`);
   };
-  for (const theme of ['light', 'dark']) {
+  const checkNarrowLayout = async (theme, withWorkflow) => {
     await js(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}; document.fonts.ready.then(() => true)`);
     await setSidebarWidth(145);
-    for (const gutter of [null, 17]) {
+    for (const gutter of [null, 11, 17]) {
       // Exercise a classic scrollbar even if the test host uses overlay scrollbars.
       const css = gutter === null ? null : await win.webContents.insertCSS(
         `#projects { scrollbar-width: auto; scrollbar-color: auto; overflow-y: scroll; }
          #projects::-webkit-scrollbar { width: ${gutter}px; }`);
       try {
-        const layout = await js(`(() => {
-          const list = document.querySelector('#projects'), group = ${group};
-          const header = group.querySelector('.project-toggle'), title = group.querySelector('.project-name');
-          const controls = group.querySelector('.project-heading .project-more');
-          const row = group.querySelector('.project-chat');
-          const rowControls = row.closest('.project-chat-row').querySelector('.project-more');
-          const style = getComputedStyle(group.querySelector('.project-details'));
-          const bounds = n => n.getBoundingClientRect();
-          return { client: list.clientWidth, scroll: list.scrollWidth, gutter: list.offsetWidth - list.clientWidth,
-            title: title.clientWidth, row: row.querySelector('.project-chat-name').clientWidth,
-            headingGap: bounds(controls).left - bounds(header).right, rowGap: bounds(rowControls).left - bounds(row).right,
-            headingControl: bounds(controls).width, rowControl: bounds(rowControls).width, border: style.borderInlineStartWidth };
+        const {first, layout} = await js(`(async () => {
+          const measure = () => {
+            const list = document.querySelector('#projects'), group = ${group};
+            const header = group.querySelector('.project-toggle'), title = group.querySelector('.project-name');
+            const controls = group.querySelector('.project-heading .project-more'), progress = group.querySelector('.project-sidebar-progress');
+            const row = group.querySelector('.project-chat'), rowControls = row.closest('.project-chat-row').querySelector('.project-more');
+            const count = group.querySelector('.project-count'), bounds = n => n.getBoundingClientRect();
+            return { client: list.clientWidth, scroll: list.scrollWidth, gutter: list.offsetWidth - list.clientWidth,
+              title: title.clientWidth, row: row.querySelector('.project-chat-name').clientWidth,
+              countFits: count.textContent === '120' && count.clientWidth > 0 && count.scrollWidth <= count.clientWidth + 1,
+              progress: bounds(progress).width, headingGap: bounds(progress.hidden ? controls : progress).left - bounds(header).right,
+              progressGap: progress.hidden ? null : bounds(controls).left - bounds(progress).right,
+              rowGap: bounds(rowControls).left - bounds(row).right, headingControl: bounds(controls).width, rowControl: bounds(rowControls).width,
+              border: getComputedStyle(group.querySelector('.project-details')).borderInlineStartWidth };
+          };
+          const first = measure();
+          // Measure a painted layout, not the first synchronous reflow after resizing or changing scrollbars.
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          return {first, layout:measure()};
         })()`);
         if (gutter !== null) assert.equal(layout.gutter, gutter, 'fixture must reserve a real scrollbar gutter');
-        assert(layout.scroll <= layout.client + 1 && layout.title >= 46 && layout.row >= 48 &&
+        assert(layout.scroll <= layout.client + 1 && layout.title >= 46 && layout.row >= 48 && layout.countFits &&
           layout.headingGap > 0 && layout.rowGap > 0 && layout.headingControl >= 24 && layout.rowControl >= 24 &&
-          layout.border === '1px', `project title, row and fixed controls must fit at 145px in ${theme} (${gutter ?? 'native'} scrollbar): ${JSON.stringify(layout)}`);
+          (withWorkflow ? layout.progress >= 24 && layout.progressGap > 0 : layout.progress === 0) && layout.border === '1px',
+          `145px sidebar, ${theme}, ${gutter ?? 'native'}px scrollbar, workflow=${withWorkflow}: ${JSON.stringify({first,layout})}`);
       } finally {
         if (css !== null) await win.webContents.removeInsertedCSS(css);
       }
     }
+  };
+  for (const theme of ['light', 'dark']) {
+    await checkNarrowLayout(theme, false);
     if (process.env.ASHUB_PROJECT_SIDEBAR_PREVIEW_DIR) {
       await setSidebarWidth(256);
       const bounds = await js(`(async () => {
@@ -434,6 +447,13 @@ app.whenReady().then(async () => {
       fs.writeFileSync(path.join(process.env.ASHUB_PROJECT_SIDEBAR_PREVIEW_DIR, `project-sidebar-${theme}.png`), (await win.webContents.capturePage(bounds)).toPNG());
     }
   }
-  console.log('PASS pinned project folds 119 conversations, keyboard disclosure, selected hierarchy, and constrained light/dark layouts');
+  workflowFeature = {id:'fixture-progress',name:'Fixture progress',scope:'application',state:'active',enabled:true,
+    pluginId:'fixture',projectResources:[{id:'fixture-progress',placement:'project-progress'}]};
+  large.activities = [{sessionId:coordinator,pluginId:'fixture',progress:{resourceId:'fixture-progress',running:1,confirmation:0}}];
+  await js(`(async () => { await (await import('/js/extensions/feature-state.js')).refreshFeaturesForNavigation();
+    await (await import('/js/projects.js')).loadSidebarProjects(); })()`);
+  await wait(`${group}.querySelector('.project-sidebar-progress').dataset.state === 'running'`);
+  for (const theme of ['light', 'dark']) await checkNarrowLayout(theme, true);
+  console.log('PASS pinned project folds 119 conversations, keyboard disclosure and 12 narrow layouts with/without an active workflow');
  }finally{win?.destroy();server?.closeAllConnections();await new Promise(r=>server?server.close(r):r());clearTimeout(watchdog);fs.rmSync(tmp,{recursive:true,force:true});}
 }).then(()=>app.exit(0),e=>{console.error(e);app.exit(1);});

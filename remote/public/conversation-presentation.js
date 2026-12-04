@@ -94,33 +94,97 @@
     return chars.length > 100 ? chars.slice(0, 100).join('') + '…' : plain;
   }
 
-  function renderThinkingContent(target, text) {
-    target.classList?.remove('thinking-formatted');
-    target.textContent = String(text ?? '');
+  function renderThinkingContent(target, text) { renderProse(target, text, null); }
+  function renderHistoryContent(target, text, bindFile, math) { renderProse(target, text, { bindFile, math }); }
+
+  // Render only the formulas found by the shared extractor. Opaque markers
+  // let the HTML renderer keep treating all source HTML as plain text.
+  function historyMath(raw, math) {
+    if (!math?.extractMath || !math?.renderMathIn) return null;
+    let nonce = 0;
+    while (raw.includes(`\uE000${nonce}:`)) nonce++;
+    const marker = `\uE000${nonce}:`;
+    const pattern = new RegExp(`${marker}(\\d+)\uE001`, 'g');
+    const formulas = [];
+    const source = math.extractMath(raw, (tex, display, original) => {
+      const index = formulas.push({ tex, display, original }) - 1;
+      return `${marker}${index}\uE001`;
+    });
+    if (!formulas.length) return null;
+    const restore = value => typeof value === 'string'
+      ? value.replace(pattern, (token, index) => formulas[index]?.original ?? token) : value;
+    return { source, restore, render(target) {
+      const nodes = document.createTreeWalker(target, NodeFilter.SHOW_TEXT);
+      const matches = [];
+      for (let node; (node = nodes.nextNode());) if (node.data.includes(marker)) matches.push(node);
+      for (const node of matches) {
+        if (node.parentElement?.closest('code, pre')) { node.data = restore(node.data); continue; }
+        const parts = document.createDocumentFragment();
+        let end = 0;
+        for (const match of node.data.matchAll(pattern)) {
+          const formula = formulas[match[1]];
+          if (!formula) continue;
+          parts.append(node.data.slice(end, match.index));
+          const span = document.createElement('span'); span.className = 'math-tex'; span.dataset.tex = formula.tex;
+          if (formula.display) span.dataset.display = '1';
+          parts.append(span); end = match.index + match[0].length;
+        }
+        parts.append(node.data.slice(end)); node.replaceWith(parts);
+      }
+      math.renderMathIn(target);
+    } };
+  }
+
+  function renderProse(target, text, history) {
+    const formatted = history ? 'history-formatted' : 'thinking-formatted';
+    const raw = String(text ?? '');
+    target.classList?.remove(formatted);
+    target.textContent = raw;
     const parser = globalThis.marked, purifier = globalThis.DOMPurify;
     if (!parser?.parse || !parser.Renderer || !purifier?.sanitize) return;
-    // Preserve reference addresses and literal HTML as inert text. Sanitizing
-    // a normal document renderer would silently discard this information.
     const escape = value => String(value ?? '').replace(/[&<>"']/g, ch => ({
       '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
     })[ch]);
+    const formulas = historyMath(raw, history?.math);
+    const restore = value => formulas ? formulas.restore(value) : value;
     const renderer = new parser.Renderer();
-    // GFM normally emits disabled inputs, which the prose sanitizer removes.
     renderer.checkbox = ({ checked }) => checked ? '☑ ' : '☐ ';
-    renderer.html = ({ text }) => escape(text);
-    renderer.link = function ({ tokens, href, title }) {
-      const label = this.parser.parseInline(tokens), address = escape(href);
-      return label + (label === address ? '' : ' (' + address + ')') + (title ? ' — ' + escape(title) : '');
-    };
-    renderer.image = ({ text, href, title }) => escape(text) + ' (' + escape(href) + ')' + (title ? ' — ' + escape(title) : '');
-    renderer.heading = function ({ tokens }) { return '<p><strong>' + this.parser.parseInline(tokens) + '</strong></p>\n'; };
+    renderer.html = ({ text }) => escape(restore(text));
+    const tags = ['p','strong','em','del','code','pre','ul','ol','li','blockquote','br','hr','table','thead','tbody','tr','th','td'];
+    const attrs = ['start'];
+    if (history) {
+      // Only the owning client can bind a workspace file. No href or src is
+      // present while parsing; reopening a transcript never fetches an image.
+      const ref = (label, href, title) => `<span data-history-file="${escape(restore(href))}"${title ? ` title="${escape(restore(title))}"` : ''}>${label}</span>`;
+      renderer.link = function ({ tokens, href, title }) { return ref(this.parser.parseInline(tokens) || escape(restore(title || href)), href, title); };
+      renderer.image = function ({ tokens, href, title }) {
+        const label = this.parser.parseInline(tokens) || escape(restore(title) || (document.documentElement.lang.startsWith('zh') ? '图片' : 'Image'));
+        return ref(label, href, title);
+      };
+      tags.push('span','h1','h2','h3','h4','h5','h6'); attrs.push('data-history-file','title');
+    } else {
+      // Diagnostics intentionally expose their reference addresses as inert text.
+      renderer.link = function ({ tokens, href, title }) {
+        const label = this.parser.parseInline(tokens), address = escape(href);
+        return label + (label === address ? '' : ' (' + address + ')') + (title ? ' — ' + escape(title) : '');
+      };
+      renderer.image = ({ text, href, title }) => escape(text) + ' (' + escape(href) + ')' + (title ? ' — ' + escape(title) : '');
+      renderer.heading = function ({ tokens }) { return '<p><strong>' + this.parser.parseInline(tokens) + '</strong></p>\n'; };
+    }
     try {
-      target.innerHTML = purifier.sanitize(parser.parse(String(text ?? ''), { renderer }), {
-        ALLOWED_TAGS: ['p','strong','em','del','code','pre','ul','ol','li','blockquote','br','hr',
-          'table','thead','tbody','tr','th','td'], ALLOWED_ATTR: ['start'],
-      });
-      target.classList?.add('thinking-formatted');
-    } catch { /* Formatting must never interrupt the stream; retain plain text. */ }
+      target.innerHTML = purifier.sanitize(parser.parse(formulas?.source ?? raw, { renderer }), { ALLOWED_TAGS: tags, ALLOWED_ATTR: attrs, ALLOW_DATA_ATTR: false });
+      if (history) for (const node of target.querySelectorAll('[data-history-file]')) {
+        const a = document.createElement('a');
+        // A linked image has one activation target, not two nested links.
+        try { if (!node.closest('a')) history.bindFile?.(a, node.dataset.historyFile); } catch { /* Malformed references stay plain labels. */ }
+        if (a.hasAttribute('href')) {
+          if (node.title) a.title = node.title;
+          a.append(...node.childNodes); node.replaceWith(a);
+        } else node.replaceWith(...node.childNodes);
+      }
+      formulas?.render(target);
+      target.classList?.add(formatted);
+    } catch { target.textContent = raw; }
   }
 
   function usageMetrics(usage = {}, contextWindow = 0) {
@@ -326,5 +390,5 @@
   }
 
   // A classic script on remote and a side-effect ESM import on desktop.
-  globalThis.AsHubConversationPresentation = Object.freeze({ eventVersion: 1, diagnosticState, turnLifecycle, activityState, activityTimestamp, renderActivityTime, toolActivityKey, usageMetrics, toolDisplayName, thinkingPreview, renderThinkingContent, parseCompactionNotice, observeCompaction, resetCompactions, appendCompaction, applyCompactionNotice, readHistoryImage, historyActivity });
+  globalThis.AsHubConversationPresentation = Object.freeze({ eventVersion: 1, diagnosticState, turnLifecycle, activityState, activityTimestamp, renderActivityTime, toolActivityKey, usageMetrics, toolDisplayName, thinkingPreview, renderThinkingContent, renderHistoryContent, parseCompactionNotice, observeCompaction, resetCompactions, appendCompaction, applyCompactionNotice, readHistoryImage, historyActivity });
 })();

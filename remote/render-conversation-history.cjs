@@ -8,7 +8,7 @@ const types = { '.html':'text/html', '.js':'text/javascript', '.css':'text/css',
 const previous = Array.from({length:8}, (_, i) => ({id:'old-'+i, role:'user', text:`第 ${i} 条早期消息\n` + '更早的内容。\n'.repeat(8)}));
 const context = [
   {id:'c1', role:'user', text:'第一屏用户原文\n' + '这是正在阅读的段落。\n'.repeat(29)},
-  {id:'c2', role:'assistant', text:'**第一屏助手原文**\n\n' + '正文并不是整理摘要。\n\n'.repeat(33), more:'detail-A', ts:Date.UTC(2026,11,2,10,9,45)},
+  {id:'c2', role:'assistant', text:'**第一屏助手原文**\n\n### 结果曲线\n\n收益：$x_1^2$，代码：`$x_1^2$`。\n\n[逐日净值 CSV]('+encodeURI('实验报告/净值.csv')+') · ![高清图]('+encodeURI('实验报告/曲线.png')+') · ![外部图片](https://example.invalid/chart.png)\n\n' + '正文并不是整理摘要。\n\n'.repeat(33), more:'detail-A', ts:Date.UTC(2026,11,2,10,9,45)},
 ];
 const pageMeta = { before:'page-A', context, pinned:{id:'old-0',role:'user',text:'置顶的早期提问'}, boundary:'branch1:start', limited:true };
 const pending = [], attempts = [];
@@ -49,7 +49,7 @@ const server = http.createServer(async (req, res) => {
       let body = ''; for await (const part of req) body += part;
       const {op,args} = JSON.parse(body);
       if (op === 'sessions') return json(res,[{instanceId:'alpha',title:'分页会话'}, {instanceId:'beta',title:'另一会话'}, {instanceId:'legacy',title:'旧设备会话'}]);
-      if (op === 'capabilities') return json(res,{});
+      if (op === 'capabilities') return json(res,{artifacts:true});
       if (op === 'conversation-history') { pending.push({args,res}); return; }
       return json(res, {error:'fixture RPC not supported'}, 404);
     }
@@ -92,6 +92,19 @@ async function test(engine, base) {
     assert.equal(await page.locator('.history-window').count(),0);
     assert.match(await root.innerText(), /第一屏用户原文/);
     assert.equal(await root.locator('strong').first().textContent(),'第一屏助手原文');
+    const historicalResult=root.locator('[data-history-id="c2"] .reply');
+    assert.equal(await historicalResult.locator('h3').count(),1);
+    assert.equal(await historicalResult.locator('.katex').count(),1,'the actual paged history retains the rendered formula');
+    assert.equal(await historicalResult.locator('code').textContent(),'$x_1^2$','a code sample is not math');
+    const savedLinks=await historicalResult.locator('a[href]').evaluateAll(nodes=>nodes.map(n=>{const u=new URL(n.href);return [n.textContent,u.pathname,u.searchParams.get('session'),u.searchParams.get('path')]}));
+    assert.deepEqual(savedLinks,[['逐日净值 CSV','/mobile/api/devices/one/artifact','alpha','实验报告/净值.csv'],['高清图','/mobile/api/devices/one/artifact','alpha','实验报告/曲线.png']]);
+    assert(!((await historicalResult.innerText()).includes('%E')) && await historicalResult.locator('img').count()===0);
+    const preview=await historicalResult.getByRole('link',{name:'逐日净值 CSV'}).evaluate(a=>{
+      const old=globalThis.AsHubFilePreview;let result;
+      try { globalThis.AsHubFilePreview={open:o=>{result=[o.name,new URL(o.url).searchParams.get('session'),o.current()]}};a.click();return result; }
+      finally { globalThis.AsHubFilePreview=old; }
+    });
+    assert.deepEqual(preview,['净值.csv','alpha',true],'a saved file opens the authorized preview for the same shared conversation');
     assert.equal(await root.locator('time').getAttribute('datetime'),'2026-12-02T10:09:45.000Z');
     await scroller.getByText('alpha 当前回复',{exact:true}).waitFor();
     assert.equal(await scroller.evaluate(n=>n.scrollWidth <= n.clientWidth + 1), true);
@@ -133,6 +146,13 @@ async function test(engine, base) {
     frame(a().res,'agent:response-chunk',{blocks:[{type:'text',text:'新实时回复'}]});
     frame(a().res,'agent:response-done'); frame(a().res,'agent:processing-done');
     await scroller.getByText('新实时回复',{exact:true}).waitFor();
+    frame(a().res,'agent:query',{query:'正在写入时停止'}); frame(a().res,'agent:processing-start');
+    frame(a().res,'agent:response-chunk',{blocks:[{type:'text',text:'**未写完的部分**'}]});
+    frame(a().res,'agent:response-segment',{text:'**未写完的部分**'}); frame(a().res,'agent:cancelled'); frame(a().res,'agent:processing-done');
+    const stopped=scroller.locator('article.reply').filter({hasText:'未写完的部分'});
+    await stopped.locator('.reply-stopped').waitFor();
+    assert.equal(await stopped.locator('strong').textContent(),'未写完的部分');
+    assert.equal(await scroller.locator('.reply-stopped').count(),1,'only the partial message is marked');
     assert.equal(await root.locator('[data-history-id="old-7"]').count(),1);
     reset(a());
     await wait(() => streamReady && !!document.querySelector('[data-history-id="old-7"]'));

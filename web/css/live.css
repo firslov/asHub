@@ -2248,7 +2248,7 @@ terminal-view .xterm-viewport { background-color: transparent !important; }
 .live-wrap .conversation-history .conversation-history-prose.agent-reply {
   padding: 0; border: 0; background: none; box-shadow: none; animation: none; transform: none;
 }
-.conversation-history-prose:not(.thinking-formatted) { white-space: pre-wrap; }
+.conversation-history-prose:not(.history-formatted) { white-space: pre-wrap; }
 .conversation-history-prose :is(pre, table) { max-width: 100%; overflow-x: auto; }
 .conversation-history-prose pre { white-space: pre; overflow-wrap: normal; }
 .conversation-history-prose table { display: block; }

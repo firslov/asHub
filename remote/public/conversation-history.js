@@ -21,7 +21,7 @@
     else scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight - anchor.distance;
   }
 
-  function create(scroller, metadata, { read, current, onRead, onPosition, resync }) {
+  function create(scroller, metadata, { read, current, onRead, onPosition, resync, bindFile }) {
     const root = element('section', 'conversation-history');
     root.setAttribute('aria-label', '对话历史'); root.tabIndex = -1;
     const rows = element('div', 'conversation-history-rows');
@@ -117,8 +117,8 @@
       const body = element('div', user ? 'conversation-history-text' : 'message reply conversation-history-text');
       let text = message.text, more = token(message.more);
       const render = () => {
-        body.textContent = text;
-        if (!user) presentation?.renderThinkingContent(body, text);
+        if (user || !presentation?.renderHistoryContent) body.textContent = text;
+        else presentation.renderHistoryContent(body, text, bindFile, globalThis.AsHubMath);
       };
       const card = !pin && activity(message.activity);
       if (card) article.append(card);

@@ -269,7 +269,10 @@ function projectTranscript(items: ReplayItem[], index: TranscriptIndex,
       final.push(item);
     } else if (ownsTerminal.has(item.name) || item.name === 'hub:branch-switched') {
       mayContinueCutTurn = false;
-      finish(item.name === 'agent:processing-done');
+      // A stop closes the turn before its cleanup processing-done arrives.
+      // coverToolLogs still requires an individually successful, exact match;
+      // pending, cancelled, failed and richer diagnostics stay in the replay.
+      finish(item.name === 'agent:processing-done' || item.name === 'agent:cancelled');
     } else if (item.name === 'agent:tool-started' || item.name === 'agent:tool-completed' ||
         item.name === 'agent:tool-output' || item.name === 'agent:tool-output-chunk') {
       tools.push(item);

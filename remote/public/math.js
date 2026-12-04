@@ -266,11 +266,15 @@ const validateCandidate = (tex, display) => {
   return result !== null;
 };
 
-const extractMath = (src) => {
+const extractMath = (src, placeholder) => {
   if (!src) return "";
   let out = "";
   let i = 0;
   const len = src.length;
+  // A host that treats raw HTML as literal can supply inert placeholders.
+  const emit = (tex, display, end) => placeholder
+    ? placeholder(tex, display, src.slice(i, end))
+    : (display ? displayPlaceholder(tex) : inlinePlaceholder(tex));
 
   while (i < len) {
     const ch = src[i];
@@ -289,7 +293,7 @@ const extractMath = (src) => {
         if (end !== -1) {
           const content = src.slice(i + 2, end);
           if (validateCandidate(content, false)) {
-            out += inlinePlaceholder(content);
+            out += emit(content, false, end + 2);
             i = end + 2;
             continue;
           }
@@ -300,7 +304,7 @@ const extractMath = (src) => {
         if (end !== -1) {
           const content = src.slice(i + 2, end);
           if (validateCandidate(content, true)) {
-            out += displayPlaceholder(content);
+            out += emit(content, true, end + 2);
             i = end + 2;
             continue;
           }
@@ -317,7 +321,7 @@ const extractMath = (src) => {
         if (end !== -1) {
           const content = src.slice(i + 2, end);
           if (validateCandidate(content, true)) {
-            out += displayPlaceholder(content);
+            out += emit(content, true, end + 2);
             i = end + 2;
             continue;
           }
@@ -334,7 +338,7 @@ const extractMath = (src) => {
         if (end !== -1) {
           const content = src.slice(i + 1, end);
           if (validateCandidate(content, false)) {
-            out += inlinePlaceholder(content);
+            out += emit(content, false, end + 1);
             i = end + 1;
             continue;
           }

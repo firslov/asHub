@@ -363,8 +363,9 @@ export const cancelReply = (session) => {
   // (trim-to-keepCount / replaceChildren) would remove a stamp appended
   // beforehand whenever unflushed chunks are pending.
   closeReply(session);
-  // closeReply removes the bubble entirely when the reply text was empty.
-  if (el && el.isConnected) {
+  // A replay batch owns a DocumentFragment until it is mounted. A nonempty
+  // reply still has a parent there; closeReply detaches an empty one.
+  if (el?.parentNode) {
     el.classList.add("cancelled");
     const stamp = document.createElement("span");
     stamp.className = "cancelled-stamp";

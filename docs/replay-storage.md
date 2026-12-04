@@ -47,8 +47,15 @@ are indexed on the same branch, independently of recent SSE and compaction.
 Open a collapsed activity section to fetch up to 12 records with short text
 previews, then read arguments or output in chunks. Unpersisted starts, SSE-only
 activity, and tool images are not reconstructed from journal text. Only proved
-closed text-log overlaps are removed from recent replay; richer and unbound
-SSE activity keeps its existing presentation. Cold disk restore is unchanged.
+closed text-log overlaps are removed from recent replay, including successful
+calls completed before a turn was stopped. Unfinished, differing or richer
+SSE activity keeps its existing presentation. On stop, the host flushes partial
+reply text before the cancellation event. While a direct stop is still settling,
+a new submit returns a retryable conflict without creating a query or queue entry:
+bridge events without a turn ID cannot then stop the next reply. Historical replies retain Markdown
+headings and labels: workspace file and image references open their own
+conversation’s normal preview on demand; replay itself does not fetch images
+or activate external links. Cold disk restore is unchanged.
 The remote web client opts in and uses the existing shared conversation grant.
 Old publishers and clients keep their legacy transport modes; archived history
 remains a separate read-only view.

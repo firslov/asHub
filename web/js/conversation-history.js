@@ -1,7 +1,8 @@
 import { effect } from '../vendor/signals-core.js';
 import { t, lang } from './i18n.js';
 import { createUserBox } from './actions.js';
-import { renderMathIn } from './utils.js';
+import { extractMath, renderMathIn } from './math.js';
+import { artifactLink } from './links.js';
 
 const cursor = value => typeof value === 'string' && value ? value : null;
 const element = (tag, className) => Object.assign(document.createElement(tag), { className });
@@ -174,9 +175,12 @@ export class ConversationHistory {
       }
       let text = message.text;
       const render = () => {
-        content.textContent = text;
-        // History is inert: render Markdown without loading image URLs or activating links.
-        if (!user) { presentation?.renderThinkingContent(content, text); renderMathIn(content); }
+        if (user || !presentation?.renderHistoryContent) { content.textContent = text; return; }
+        const owner = `/${this.view.id}/`;
+        presentation.renderHistoryContent(content, text, (a, href) => {
+          const file = artifactLink(href, location.origin + owner, true);
+          if (file?.pathname === owner + 'artifacts' && file.searchParams.get('path')) a.href = file.href;
+        }, { extractMath, renderMathIn });
       };
       render();
       for (const imageCursor of (Array.isArray(message.images) ? message.images.slice(0,8) : [])) {

@@ -194,6 +194,7 @@ main{height:var(--viewport-height,100dvh)}
 .step > summary { min-height: 36px; overflow-wrap: anywhere; }
 .detail pre { margin: 6px 0 12px; line-height: 1.7; }
 .detail .thinking-text { background: transparent; padding: 6px 0; font-family: inherit; }
+.reply-stopped { display: block; margin-top: .35rem; color: var(--muted); font-size: 12px; }
 .interruption { border-left: 2px solid var(--error); padding: 5px 0 5px 14px; font-size: 13px; color: var(--text); }
 .plan { margin: 14px 0 24px; font-size: 13px; }
 .plan > summary { min-height: 44px; cursor: pointer; }
@@ -344,7 +345,7 @@ dialog.model-dialog { width: min(480px,calc(100vw - 24px)); height: min(650px,ca
 .conversation-history .conversation-history-message { margin-block: 1rem 1.4rem; min-inline-size: 0; }
 .conversation-history-time { display: block; margin-block-start: .35rem; font-variant-numeric: tabular-nums; }
 .conversation-history-text.message { margin: 0; }
-.conversation-history-text:not(.thinking-formatted) { white-space: pre-wrap; }
+.conversation-history-text:not(.history-formatted) { white-space: pre-wrap; }
 .conversation-history-text :is(pre, table, img) { max-inline-size: 100%; }
 .conversation-history-text img, .conversation-history-image { max-inline-size: 100%; height: auto; }
 .conversation-history-image { display: block; max-block-size: 360px; object-fit: contain; border-radius: 10px; }

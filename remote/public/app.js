@@ -1139,6 +1139,10 @@ function receiveConversationHistory(metadata) {
     conversationHistory = presentation.create(messages, metadata, {
       current: () => g === generation && did === device && sid === session && auth === authGeneration && !viewHidden(),
       read: (mode, cursor, signal) => rpc('conversation-history', { session: sid, cursor, mode }, did, signal),
+      bindFile: (a, href) => {
+        const file = artifactTarget(href, sid);
+        if (file?.session === sid && file.path) bindArtifactLink(a, file, did, () => g === generation && auth === authGeneration && did === device && sid === session);
+      },
       onRead: () => readHistory(false),
       onPosition: () => { lastScrollTop = messages.scrollTop; scroll(nearBottom()); },
       resync: () => { readHistory(false); connectStream(); },
@@ -1476,6 +1480,17 @@ async function showArtifactDownload(url, name, did) {
       : e.name === 'TypeError' || e.name === 'NetworkError' ? '文件传输中断，请检查网络和电脑连接，返回对话后重试' : e.message;
   } finally { clearTimeout(timeout); }
 }
+function bindArtifactLink(a, file, did, current = () => device === did) {
+  const url = new URL(`api/devices/${did}/artifact`, base);
+  url.searchParams.set('session', file.session); url.searchParams.set('path', file.path);
+  a.href = url.href; a.download = file.path.split('/').pop() || 'download'; a.rel = 'noreferrer noopener'; a.target = '_blank';
+  a.onclick = event => {
+    event.preventDefault();
+    if (!current()) return;
+    if (!capabilities.artifacts) { notice('请更新桌面端以下载成果文件'); return; }
+    void showArtifactPreview(url, a.download, did);
+  };
+}
 const markdownTableState = new WeakMap();
 function renderMarkdown(target, text, owner = session, did = device) {
   const savedImages = globalThis.AsHubImageResources?.preserve(target);
@@ -1513,16 +1528,8 @@ function renderMarkdown(target, text, owner = session, did = device) {
     const href = a.getAttribute('href'); let file;
     try { file = artifactTarget(href, owner); } catch { a.removeAttribute('href'); continue; }
     a.rel = 'noreferrer noopener'; a.target = '_blank';
-    if (file) {
-      const url = new URL(`api/devices/${did}/artifact`, base); url.searchParams.set('session', file.session); url.searchParams.set('path', file.path);
-      a.href = url.href; a.download = file.path.split('/').pop() || 'download';
-      a.onclick = event => {
-        event.preventDefault();
-        if (!capabilities.artifacts) { notice('请更新桌面端以下载成果文件'); return; }
-        if (device !== did) return;
-        void showArtifactPreview(url, a.download, did);
-      };
-    } else if (!/^https?:/.test(a.href) || ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(a.href).hostname)) a.removeAttribute('href');
+    if (file) bindArtifactLink(a, file, did);
+    else if (!/^https?:/.test(a.href) || ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(a.href).hostname)) a.removeAttribute('href');
   }
   const tables = target.querySelectorAll('table');
   tables.forEach((table, index) => {
@@ -1916,7 +1923,11 @@ function frame(data) {
     applyRequestPhase(p.phase);
   }
   else if (name === 'agent:processing-done' || name === 'agent:cancelled') {
+    const stopped = name === 'agent:cancelled' && reply?.text.trim() ? reply.el : null;
     finishReply();
+    // Only the partial reply being closed owns this label, not earlier prose
+    // or the next response. Append after the final Markdown render.
+    if (stopped) stopped.append(el('span', '已停止', 'reply-stopped'));
     // Normal completion does not resolve background approvals. Their own
     // resolved/cleanup/expiry events remain authoritative; cancel stops all.
     turnOutcome = lifecycle.outcome === 'done' ? '' : lifecycle.outcome;

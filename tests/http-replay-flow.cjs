@@ -74,10 +74,123 @@ async function queueReplayFixture(t, onResponse = () => {}) {
   };
   const frame=(name,payload)=>h.sseFrame({source:id,name,ts:1},payload);
   const queue=async()=>{const response=await fetch(`${base}/${id}/queue`);assert.equal(response.status,200);return response.json();};
-  return {h,s,id,post,connect,frame,queue};
+  return {h,s,id,post,connect,frame,queue,clock:e.clock,timers:e.timers};
 }
 const replayEnding=event=>event.meta.name==='hub:replay-done';
 const queuedControls=events=>events.filter(e=>['agent:queued','agent:queue-updated'].includes(e.meta.name));
+
+test('HTTP stop puts buffered reply text before the terminal, with or without a bridge cancellation event', async t => {
+  const {h,s,id,post,connect}=await queueReplayFixture(t);
+  for(const running of [true,false]) {
+    const text=running?'partial from the active bridge':'partial from an idle bridge';
+    s.replay=[];
+    s.bridge.isProcessing=()=>running;
+    s.bridge.cancel=()=>{if(running)h.routeEvent(s,{name:'agent:cancelled',payload:{}});};
+    h.routeEvent(s,{name:'agent:response-chunk',payload:{blocks:[{type:'text',text}]}});
+    const stopped=await post(`/${id}/cancel`,{});assert.equal(stopped.status,200);await stopped.json();
+    const saved=s.replay.map(f=>JSON.parse(f.split('\ndata: ')[1]));
+    assert.deepEqual(saved.map(e=>e.meta.name),['agent:response-segment','agent:cancelled'],'buffered Markdown must be published before the stop');
+    assert.equal(saved[0].payload.text,text);assert.equal(s.segmentText,'');
+    const ids=s.replay.map(f=>Number(/^id: (\d+)/.exec(f)[1]));assert(ids[0]<ids[1],'incremental replay IDs remain ordered');
+    const reread=await (await connect('recent'))(replayEnding);
+    assert.deepEqual(reread.filter(e=>['agent:response-segment','agent:cancelled'].includes(e.meta.name)).map(e=>e.meta.name),saved.map(e=>e.meta.name));
+  }
+});
+
+for (const terminal of ['rejected-after-stop','returned-cancelled','event-then-rejected','kernel-finally']) {
+  test(`HTTP stop seals the reply and exposes one cancellation (${terminal})`, async t => {
+    const {s,id,post,connect}=await queueReplayFixture(t);
+    const bridge=s.bridge, live=await connect('all');
+    await live(replayEnding);
+    let turn, stops=0;
+    const output=text=>bridge.emit('event',{name:'agent:response-chunk',payload:{blocks:[{type:'text',text}]}});
+    bridge.isProcessing=()=>!!turn;
+    bridge.submit=()=>{turn=Promise.withResolvers();return turn.promise;};
+    bridge.cancel=()=>{stops++;};
+    const settled=async value=>{const old=turn;turn=undefined;value(old);await tick();};
+    assert.equal((await post(`/${id}/submit`,{query:'first question'})).status,200);
+    output('before stop ');
+    assert.equal((await post(`/${id}/cancel`,{})).status,200);
+    assert.equal(stops,1);
+    output('final buffer');
+    if(terminal==='event-then-rejected'||terminal==='kernel-finally')bridge.emit('event',{name:'agent:cancelled',payload:{}});
+    if(terminal==='kernel-finally') {
+      output('\n');
+      bridge.emit('event',{name:'agent:response-done',payload:{response:'before stop final buffer'}});
+    }
+    await settled(['returned-cancelled','kernel-finally'].includes(terminal)?old=>old.resolve({stopReason:'cancelled'}):old=>old.reject(Error('backend stopped the pending turn')));
+    const significant=events=>Array.from(events).filter(e=>['agent:response-segment','agent:cancelled','agent:processing-done','agent:error'].includes(e.meta.name))
+      .map(e=>[e.meta.name,e.payload.text]);
+    const first=significant(s.replay.map(f=>JSON.parse(f.split('\ndata: ')[1])));
+    assert.deepEqual(first.slice(0,2),[['agent:response-segment','before stop final buffer'],['agent:cancelled',undefined]]);
+    assert.equal(first.filter(([name])=>name==='agent:cancelled').length,1);
+    assert(!first.some(([name])=>name==='agent:error'));
+    assert.deepEqual(first.filter(([name])=>name==='agent:response-segment'),[['agent:response-segment','before stop final buffer']]);
+    if(terminal==='kernel-finally')assert(!s.replay.some(frame=>JSON.parse(frame.split('\ndata: ')[1]).meta.name==='agent:response-done'));
+    assert.equal((await post(`/${id}/submit`,{query:'second question'})).status,200);
+    output('only the second turn');
+    await settled(old=>old.resolve({stopReason:'end_turn'}));
+    let secondStarted=false;
+    const onWire=await live(e=>{
+      if(e.meta.name==='agent:query'&&e.payload.query==='second question')secondStarted=true;
+      return secondStarted&&e.meta.name==='agent:processing-done';
+    });
+    const replay=await (await connect('all'))(replayEnding);
+    assert.deepEqual(significant(replay).slice(-2),[['agent:response-segment','only the second turn'],['agent:processing-done',undefined]]);
+    assert.deepEqual(significant(onWire).slice(0,2),first.slice(0,2));
+  });
+}
+
+test('a stopping direct turn keeps ownership until settlement, even if its bridge already reports idle', async t => {
+  const {s,id,post,connect}=await queueReplayFixture(t);
+  const bridge=s.bridge, pending=[], next='message after stop'; let busy=false, stops=0;
+  bridge.isProcessing=()=>busy;
+  bridge.supportsQueue=true;
+  bridge.submit=()=>{busy=true;const d=Promise.withResolvers();pending.push(d);return d.promise;};
+  bridge.cancel=()=>{stops++;busy=false;}; // The terminal event and submit promise arrive separately.
+  const send=query=>post(`/${id}/submit`,{query}), stop=()=>post(`/${id}/cancel`,{});
+  const emit=(name,payload={})=>bridge.emit('event',{name,payload});
+  const saved=()=>s.replay.map(f=>JSON.parse(f.split('\ndata: ')[1]));
+  assert.equal((await send('first message')).status,200);
+  assert.equal((await stop()).status,200);
+  // The client can retry a conflict; do not dispatch or record the new text before the old boundary.
+  assert.equal((await send(next)).status,409);
+  assert.equal((await stop()).status,200);
+  assert.equal(stops,1);
+  assert.equal(pending.length,1);
+  assert(!saved().some(e=>e.payload.query===next));
+  emit('agent:cancelled');
+  assert.equal((await send(next)).status,409,'late cleanup still owns the old submission');
+  pending[0].reject(Error('old turn was cancelled')); await tick();
+  assert.equal((await stop()).status,200,'a repeated stop after settlement is harmless');
+  assert.equal((await send(next)).status,200);
+  emit('agent:response-chunk',{blocks:[{type:'text',text:'second answer'}]});
+  busy=false; pending[1].resolve({stopReason:'end_turn'}); await tick();
+  const replay=await (await connect('all'))(replayEnding);
+  const relevant=replay.filter(e=>['agent:query','agent:response-segment','agent:cancelled','agent:error','agent:processing-done'].includes(e.meta.name));
+  assert.deepEqual(relevant.map(e=>[e.meta.name,e.payload.query??e.payload.text]),[
+    ['agent:query','first message'],['agent:cancelled',undefined],['agent:query',next],['agent:response-segment','second answer'],['agent:processing-done',undefined],
+  ]);
+  assert.equal(s._cancelled,false);
+});
+
+test('a bridge that signals cancellation but never settles cannot lock out the next direct submit forever', async t => {
+  const {s,id,post,clock,timers}=await queueReplayFixture(t);
+  let busy=false, resolveNext;
+  s.bridge.isProcessing=()=>busy;
+  s.bridge.submit=()=>{busy=true;return new Promise(resolve=>{resolveNext=resolve;});};
+  s.bridge.cancel=()=>{busy=false;s.bridge.emit('event',{name:'agent:cancelled',payload:{}});};
+  const send=query=>post(`/${id}/submit`,{query});
+  assert.equal((await send('never settles')).status,200);
+  assert.equal((await post(`/${id}/cancel`,{})).status,200);
+  assert.equal((await send('retry')).status,409);
+  const watchdog=timers.get(s._idleTimer);
+  assert.ok(watchdog,'the original deadline still bounds settlement');
+  clock(s.lastActivity+watchdog.ms+1);watchdog.fn();await tick();
+  assert.equal((await send('retry')).status,200);
+  busy=false;resolveNext({stopReason:'end_turn'});await tick();
+  assert.equal(s.replay.filter(f=>JSON.parse(f.split('\ndata: ')[1]).meta.name==='agent:cancelled').length,1);
+});
 
 test('bounded replay does not resurrect a consumed queued prompt when its durable row replaces the query frame', async t => {
   const {s,id,post,connect,frame,queue}=await queueReplayFixture(t);

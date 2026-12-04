@@ -80,6 +80,19 @@ test('live completion followed by stored segment renders exactly once', () => {
   r.send('agent:response-segment', { text: 'Hello 🟡' }); r.send('agent:processing-done');
   assert.deepEqual(r.replies(), ['Hello 🟡']);
 });
+test('a stopped remote text reply stays marked once, without marking the following normal reply', () => {
+  for (const replay of [false, true]) {
+    const r = setup();
+    r.send('agent:query', {query:'question'}); r.send('agent:processing-start');
+    if (!replay) r.send('agent:response-chunk', {blocks:[{type:'text', text:'Partial answer'}]});
+    r.send('agent:response-segment', {text:'Partial answer'});
+    r.send('agent:cancelled'); r.send('agent:cancelled'); r.send('agent:processing-done');
+    r.send('agent:query', {query:'next'}); r.send('agent:response-segment', {text:'Complete answer'}); r.send('agent:processing-done');
+    const answers=r.$('messages').children.filter(e=>e.classList.contains('reply'));
+    assert.deepEqual(answers.map(n=>n.innerHTML),['Partial answer','Complete answer']);
+    assert.deepEqual(answers.map(n=>n.children.map(child=>child.textContent)),[['已停止'],[]]);
+  }
+});
 test('replayed tool steps and final answer retain their order without duplication', () => {
   const r = setup(); r.send('agent:query', { query: 'review' });
   r.send('agent:response-segment', { text: 'I will inspect.' });

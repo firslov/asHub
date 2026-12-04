@@ -1715,20 +1715,21 @@ export function startHub(opts: HubOpts): {
       }
       if (req.method === "POST" && rest === "/cancel") {
         try { extensionMessages.stopTarget(session.id); } catch (e) { console.error("[hub] message authorization persistence failed", e); }
-        const wasProcessing = session.bridge.isProcessing?.() ?? false;
-        // Record the user's intent before aborting. A worker that ignores
-        // session/cancel may reject on transport close rather than reply.
-        if (session.projectWorker && session._taskAbort) session._cancelled = true;
-        try { requestTurnCancellation(session); } catch (err) { console.error("[hub] cancel:", err); }
-        // If the bridge was not actually processing (e.g. restored session
-        // with a dangling processing-start in replay), force-push a cancel
-        // frame so the UI exits the stuck "thinking" state.
-        if (!wasProcessing) {
-          session.isProcessing = false;
-          pushFrame(session, "agent:cancelled", sseFrame(
-            { source: id, ts: Date.now(), id: `hub:${id}:cancel`, name: "agent:cancelled" },
-            {},
-          ));
+        const turn = directTurns.get(session);
+        const wasProcessing = !!turn || (session.bridge.isProcessing?.() ?? false);
+        // A bridge may reject rather than emit a cancellation event. Bind the
+        // user's stop to this submission, not to later turns in the session.
+        if (!turn?.stopRequested && !turn?.cancellationSent) {
+          if (turn) turn.stopRequested = true;
+          try { requestTurnCancellation(session); } catch (err) {
+            if (turn) turn.stopRequested = false;
+            console.error("[hub] cancel:", err);
+          }
+        }
+        // An idle/restored bridge may have no terminal event for a dangling
+        // reply. Use the ordinary boundary, without replaying an existing stop.
+        if (!wasProcessing && (!session._cancelled || session.isProcessing || session.segmentText)) {
+          routeEvent(session, { name: "agent:cancelled", payload: {} });
         }
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: true }));
@@ -2413,6 +2414,7 @@ async function restoreSessions(sessions: Map<string, Session>, opts: HubOpts): P
 // is idempotent (timers never stack), and a stale stop(token) from a finished
 // turn can't kill a newer turn's watchdog.
 let idleWatchdogSeq = 0;
+const directTurns = new WeakMap<Session, { stopRequested: boolean; cancellationSent: boolean }>();
 
 function requestTurnCancellation(session: Session): void {
   if (session.projectWorker) {
@@ -2567,8 +2569,12 @@ function routeEvent(session: Session, e: BusEvent): void {
   if (e.name === "agent:tool-started") session.toolsRunning++;
   if (e.name === "agent:tool-completed" && session.toolsRunning > 0) session.toolsRunning--;
 
+  // The kernel closes a stopped turn with a synthetic newline and full
+  // response-done after cancelled. The visible reply is already sealed.
+  if (session._cancelled && e.name === "agent:response-done") return;
   if (e.name === "agent:response-chunk") {
     const blocks = (e.payload as { blocks?: Array<{ type: string; text?: string }> })?.blocks ?? [];
+    if (session._cancelled && blocks.every(b => b.type === "text" && !b.text?.trim())) return;
     for (const b of blocks) if (b.type === "text" && b.text) {
       if (!session.segmentText) session.segmentStartedAt = meta.ts;
       session.segmentText += b.text;
@@ -2689,7 +2695,15 @@ function routeEvent(session: Session, e: BusEvent): void {
   }
 
   if (e.name === "agent:cancelled") {
-    stopIdleWatchdog(session);
+    // Chunks are live-only until flushed. Keep the last visible Markdown
+    // before the stop both on the wire and on replay, even without a later done.
+    const turn = directTurns.get(session);
+    if (turn?.cancellationSent) return;
+    if (turn) turn.cancellationSent = true;
+    flushSegment(session);
+    // For a direct submit its settlement clears the watchdog. A terminal
+    // event alone must not leave a never-settling bridge holding admission.
+    if (!turn) stopIdleWatchdog(session);
     session.isProcessing = false;
     session._cancelled = true;
     session.toolsRunning = 0;
@@ -3906,6 +3920,12 @@ async function submitQuery(session: Session, query: string,
     if (session.projectWorker && (!taskId || !taskPort || !beforeSubmit || !session.bridge?.submitTask)) {
       throw new Error("Project worker only accepts an authorized task");
     }
+    // Cancellation notifications are not tagged with a turn ID. A bridge can
+    // report idle before emitting the old stop or before its promise settles.
+    // Do not admit a direct OR queued message into that gap (cancel can also
+    // discard the bridge's queue). No task receipt or new query has been made.
+    const previous = directTurns.get(session);
+    if (previous?.stopRequested || previous?.cancellationSent) throw new Error("Previous reply is stopping; retry when it finishes.");
     beforeSubmit?.();
     if (session._closed || session._closing) { throw new Error("session closed"); }
     if (session._contextBroken) { throw new Error("context recovery required; restart asHub before continuing this session"); }
@@ -3981,6 +4001,9 @@ async function submitQuery(session: Session, query: string,
       ? JSON.stringify({ query, images })
       : query;
 
+    const turn = queued ? undefined : { stopRequested: false, cancellationSent: false };
+    if (turn) directTurns.set(session, turn);
+    const stillCurrent = () => !turn || directTurns.get(session) === turn;
     const submitted = taskAbort
       ? Promise.resolve().then(() => {
         taskAbort.signal.throwIfAborted();
@@ -3999,8 +4022,11 @@ async function submitQuery(session: Session, query: string,
             { query, queueId, delivery: item.delivery, ...(imageRefs?.length ? { images: imageRefs } : {}) }));
           return;
         }
-        settled?.(session._cancelled ? "cancelled" : "completed");
-        if (taskId) session.collaboration?.finish(taskId, session._cancelled ? "cancelled" : "completed");
+        const cancelled = result.stopReason === "cancelled" || !!turn?.cancellationSent || !!(taskAbort && turn?.stopRequested);
+        if (stillCurrent() && cancelled && !turn?.cancellationSent) routeEvent(session, { name: "agent:cancelled", payload: {} });
+        settled?.(cancelled ? "cancelled" : "completed");
+        if (taskId) session.collaboration?.finish(taskId, cancelled ? "cancelled" : "completed");
+        if (!stillCurrent()) return;
         flushSegment(session);
         session.isProcessing = false;
         // Only mark unread if no one is watching (no active SSE client).
@@ -4028,13 +4054,13 @@ async function submitQuery(session: Session, query: string,
         }
       })
       .catch((err) => {
-        const cancelled = !!taskAbort && (session._cancelled || session._closed || session._closing);
+        const cancelled = !!(turn?.stopRequested || turn?.cancellationSent || (taskAbort && (session._closed || session._closing)));
         const state = cancelled ? "cancelled" : "failed";
         const detail = cancelled ? undefined : String(err);
         settled?.(state, detail);
         if (taskId) session.collaboration?.finish(taskId, state, detail);
         cleanup();
-        if (session._closed || session._closing) return;
+        if (session._closed || session._closing || !stillCurrent()) return;
         if (queueId) {
           session.queuedItems?.delete(queueId);
           const index = session.queuedQueries?.indexOf(query) ?? -1;
@@ -4048,12 +4074,15 @@ async function submitQuery(session: Session, query: string,
         // also bleed into the next turn's first flush (stale segment bug).
         flushSegment(session);
         session.isProcessing = false;
-        if (cancelled) routeEvent(session, { name: "agent:cancelled", payload: {} });
-        else pushFrame(session, "agent:error", sseFrame(meta("agent:error"), { message: String(err) }));
+        if (cancelled) {
+          if (!turn?.cancellationSent) routeEvent(session, { name: "agent:cancelled", payload: {} });
+        } else pushFrame(session, "agent:error", sseFrame(meta("agent:error"), { message: String(err) }));
         void withContextLock(session, async () => { await session.capture?.flush(); await tagLastQueryFrame(session); })
           .catch(e => console.error("[hub] error-turn capture failed:", e));
         _flushBuf(session.id);
         saveSessionMetaDebounced(session);
+      }).finally(() => {
+        if (turn && stillCurrent()) directTurns.delete(session);
       });
 
     return { ok: true, queued, ...(queueId ? { queueId } : {}) };

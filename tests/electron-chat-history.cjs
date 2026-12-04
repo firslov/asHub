@@ -5,7 +5,7 @@ const e=env();process.env.AGENT_SH_HOME=e.dir;app.setPath('userData',path.join(e
 app.on('window-all-closed',()=>{});
 let win,hub;const timer=setTimeout(()=>{console.error('Transcript UI timeout');app.exit(1);},30000);
 app.whenReady().then(async()=>{try{
- const h=e.load('src/hub.ts','export const verify={startHub,owners:_replayOwners,rebuildReplay,publishCompaction,sseFrame};').verify;
+ const h=e.load('src/hub.ts','export const verify={startHub,owners:_replayOwners,rebuildReplay,publishCompaction,sseFrame,routeEvent};').verify;
  hub=h.startHub({host:'127.0.0.1',port:0,webRoot:path.join(root,'web'),makeBridge:o=>new Bridge(o)});
  if(!hub.server.listening)await once(hub.server,'listening');const base='http://127.0.0.1:'+hub.server.address().port;
  const {instanceId:id}=await (await fetch(base+'/sessions',{method:'POST',body:JSON.stringify({cwd:e.dir,kind:'agent'})})).json();
@@ -14,8 +14,13 @@ app.whenReady().then(async()=>{try{
  const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/hZkAAAAASUVORK5CYII=';
  data[48].content=[{type:'image_url',image_url:{url:'data:image/png;base64,'+png}}];
  data[44].content=data[46].content='这两条独立提问内容相同';
+ const resultPath='实验报告/2022/净值.csv', encoded=encodeURI(resultPath);
+ data[49].content=`### 结果曲线\n\n**累计收益** · [逐日净值 CSV](${encoded}) · ![高清图](${encodeURI('实验报告/曲线.png')}) · [外站](https://example.invalid/info) · ![外部图片](https://example.invalid/image.png)`;
  const preview='正文 51\n\n'+('这是一段长度超过预览下限的完整正文。'.repeat(65))+'\n\n';
- data[51].content=preview+'正文从下一段接续。'.repeat(125)+'**展开后可见的加粗**';
+ const detailPath='实验报告/2022/净值 Q4 (终稿).csv';
+ data[51].content=preview+'正文从下一段接续。'.repeat(125)+
+  '**展开后可见的加粗**\n\n历史公式 $x_1^2$，行内代码 `$x_1^2$`。\n\n~~~tex\n$x_1^2$\n~~~\n\n'+
+  `<b>HTML 作为文字</b>\n\n[**最终** \`净值 Q4 (终稿).csv\`](<${detailPath}> "CSV 明细") · ![**高清** \`曲线.png\`](${encodeURI('实验报告/曲线.png')} "日终图")`;
  // A genuine tree/replay with known stable IDs, no real model or user data.
  const call={id:'saved-old-tool',type:'function',function:{name:'read_file',arguments:'{"path":"fixture.txt"}'}};
  const output='STORE ONLY '+ 'z'.repeat(54_000) + ' TOOL TAIL';
@@ -26,6 +31,16 @@ app.whenReady().then(async()=>{try{
  await h.rebuildReplay(s,data,ids);
  const expectedFrom=i=>Array.from(ids).slice(i);
  win=new BrowserWindow({show:true,width:1280,height:800,webPreferences:{contextIsolation:true,nodeIntegration:false,backgroundThrottling:false}});
+ let failFirst=true;
+ const implicitResources=[];
+ win.webContents.session.webRequest.onBeforeRequest({urls:['http://*/*','https://*/*']},({url},done)=>{
+  const request=new URL(url);
+  if (request.hostname==='example.invalid' || request.pathname===`/${id}/artifacts`) implicitResources.push(url);
+  if (request.origin!==base) return done({cancel:true});
+  const cancel=failFirst && request.searchParams.get('detail')?.startsWith(`${ids[51]}.`);
+  if(cancel)failFirst=false;
+  done({cancel:!!cancel});
+ });
  await win.loadURL(base);const js=code=>win.webContents.executeJavaScript(code);
  const wait=async code=>{for(let i=0;i<160;i++){if(await js(code))return;await new Promise(r=>setTimeout(r,25));}throw Error('Timed out: '+code);};
  await js(`(async()=>{(await import('/js/i18n.js')).setLang('zh');(await import('/js/session-manager.js')).openTab(${JSON.stringify(id)})})()`);
@@ -45,19 +60,18 @@ app.whenReady().then(async()=>{try{
  const reply=`[data-history-id="${ids[51]}"]`;
  const expand=`${reply} .conversation-history-expand`;
  const withinReply=code=>js(`(()=>{const row=document.querySelector(${JSON.stringify(reply)}),button=row.querySelector('.conversation-history-expand');return (${code});})()`);
+ const historyResult = `[data-history-id="${ids[49]}"] .conversation-history-prose`;
+ const resultInfo=()=>js(`(()=>{const n=document.querySelector(${JSON.stringify(historyResult)});return {heading:n.querySelector('h3')?.textContent,links:[...n.querySelectorAll('a[href]')].map(a=>[a.textContent,new URL(a.href).pathname,new URL(a.href).searchParams.get('path')]),inert:!n.querySelector('img,iframe'),encoded:n.textContent.includes('%E')};})()`);
+ const expectedResult={heading:'结果曲线',links:[['逐日净值 CSV',`/${id}/artifacts`,resultPath],['高清图',`/${id}/artifacts`,'实验报告/曲线.png']],inert:true,encoded:false};
+ assert.deepEqual(await resultInfo(),expectedResult,'replayed assistant prose must retain headings and readable session-bound file links');
+ const opened=await js(`(()=>{let captured;const old=globalThis.AsHubFilePreview;try{globalThis.AsHubFilePreview={open:x=>{captured=x.url}};document.querySelector(${JSON.stringify(historyResult+' a')}).click();return captured?new URL(captured).searchParams.get('path'):null}finally{globalThis.AsHubFilePreview=old}})()`);
+ assert.equal(opened,resultPath,'activating a saved result uses the ordinary file preview');
  assert.match(await withinReply("row.querySelector('.conversation-history-prose').textContent"), /完整正文。\s*$/);
  assert.equal(await withinReply('button.textContent'),'展开此回复');
  assert(await withinReply("document.getElementById(button.getAttribute('aria-controls'))===row.querySelector('.conversation-history-prose')"));
  // Assert the layout size; the real pointer assertion below checks actual hit-testing.
  const buttonSize=await withinReply(`({height:button.offsetHeight,border:getComputedStyle(button).borderTopWidth})`);
  assert(buttonSize.height>=32 && buttonSize.border==='0px',JSON.stringify(buttonSize));
- let failFirst=true;
- win.webContents.session.webRequest.onBeforeRequest({urls:[`${base}/*`]},({url},done)=>{
-  const detail=new URL(url).searchParams.get('detail');
-  const cancel=failFirst && detail?.startsWith(`${ids[51]}.`);
-  if(cancel)failFirst=false;
-  done({cancel:!!cancel});
- });
  const clickExpand=async()=>{
   const {x,y,hit}=await js(`(()=>{const b=document.querySelector(${JSON.stringify(expand)});b.scrollIntoView({block:'center'});const r=b.getBoundingClientRect();const x=Math.round(r.x+r.width/2),y=Math.round(r.y+r.height/2);return {x,y,hit:document.elementFromPoint(x,y)===b};})()`);
   assert(hit,'the visible disclosure can be hit with a real mouse event');
@@ -73,6 +87,13 @@ app.whenReady().then(async()=>{try{
  assert.equal(await withinReply("button.getAttribute('aria-disabled')"),null);
  await withinReply('(button.focus({preventScroll:true}), button.click())');
  await wait(`document.querySelector(${JSON.stringify(reply+' strong')})?.textContent==='展开后可见的加粗'`);
+ const markup = await withinReply(`({math:row.querySelectorAll('.katex').length,
+   literal:[...row.querySelectorAll('code')].slice(0,2).map(code=>code.textContent.trim()),
+   raw:row.querySelector('.conversation-history-prose').textContent.includes('<b>HTML 作为文字</b>') && !row.querySelector('b'),
+   links:[...row.querySelectorAll('a[href]')].map(a=>[a.querySelector('strong')?.textContent,a.querySelector('code')?.textContent,a.title,new URL(a.href).searchParams.get('path')])})`);
+ assert.deepEqual(markup,{math:1,literal:['$x_1^2$','$x_1^2$'],raw:true,
+   links:[['最终','净值 Q4 (终稿).csv','CSV 明细',detailPath],['高清','曲线.png','日终图','实验报告/曲线.png']]},
+   'expanded history renders prose math and formatted file references, not code or raw HTML');
  assert.equal(await withinReply("getComputedStyle(button).display"),'none');
  assert(await withinReply('document.activeElement === row'),'the completed disclosure moves focus to its reply');
  assert.deepEqual(await rows(),expectedFrom(28),'expanding text does not load more messages');
@@ -157,6 +178,28 @@ app.whenReady().then(async()=>{try{
  const queued=await js(`[...document.querySelectorAll('.agent-box.pending')].map(box=>box.dataset.queueId)`);
  assert.deepEqual(queued,[live],'bounded replay keeps the live queue entry, not the already-consumed one');
  assert.equal(await js(`document.getElementById('query').value`),'保持此草稿');
- console.log('PASS desktop history: bounded initial mount, original text and tool paging, focus, pixel anchor, live compaction, narrow viewport, exact queue replay and draft');
+ const partial='尚未写入历史的 **中止片段**';
+ const emit=(name,payload={})=>h.routeEvent(s,{name,payload}); let stops=0;
+ s.bridge.isProcessing=()=>s.isProcessing; s.isProcessing=true;
+ s.bridge.cancel=()=>{stops++;emit('agent:cancelled');emit('agent:processing-done');};
+ await js(`{const q=document.querySelector('#query');q.value='';q.dispatchEvent(new Event('input',{bubbles:true}));}`);
+ emit('agent:query',{query:'中止样本'});emit('agent:processing-start');emit('agent:response-chunk',{blocks:[{type:'text',text:partial}]});
+ await wait(`!!document.querySelector('#send-btn.busy:not(:disabled)') && !!document.querySelector('.agent-reply.streaming strong')`);
+ await js(`document.querySelector('#send-btn').click()`);
+ await wait(`!!document.querySelector('.agent-reply.cancelled .cancelled-stamp')`);
+ assert.equal(stops,1,'the real stop control reaches the owning bridge once');
+ assert.equal(await js(`document.querySelector('.agent-reply.cancelled strong')?.textContent`),'中止片段');
+ assert.deepEqual(await resultInfo(),expectedResult,'stopping a live turn preserves earlier result links');
+ await reconnect();
+ await wait(`!![...document.querySelectorAll('.agent-reply strong')].find(n=>n.textContent==='中止片段') && !document.querySelector('session-view:not([hidden])').state.replaying`);
+ assert.equal(await js(`document.querySelector('.agent-reply.cancelled strong')?.textContent`),'中止片段','a replay fragment keeps the interrupted partial reply and its stop label');
+ assert.deepEqual(await resultInfo(),expectedResult,'stopping a later turn does not downgrade an older reply');
+ if(process.env.CHAT_UI_SCREENSHOTS){
+   win.setContentSize(1050,780);await wait('innerWidth===1050');
+   const rect=await js(`(async()=>{const n=document.querySelector(${JSON.stringify(historyResult)});n.scrollIntoView({block:'center'});await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));const b=n.getBoundingClientRect();return {x:Math.floor(b.left),y:Math.floor(b.top),width:Math.ceil(b.width),height:Math.ceil(b.height)};})()`);
+   require('node:fs').writeFileSync(path.join(process.env.CHAT_UI_SCREENSHOTS,'stopped-history-links.png'),(await win.webContents.capturePage(rect)).toPNG());
+ }
+ assert.deepEqual(implicitResources,[],'loading, expanding and reconnecting historical markup never requests its images or result files');
+ console.log('PASS desktop history: bounded transcript, paging/focus, queue and cancelled replay, inert resources, math, code literals and session-owned result links');
  win.destroy();await hub.shutdown();clearTimeout(timer);app.exit(0);
 }catch(error){console.error(error);win?.destroy();try{await hub?.shutdown();}catch{}clearTimeout(timer);app.exit(1);}});

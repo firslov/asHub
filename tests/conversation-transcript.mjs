@@ -305,10 +305,18 @@ test('a proved replay overlap takes the durable route; live, unbound and differe
   const closed = desktopHistory([query,...diagnostic,terminal], nameOf,index);
   assert.equal(closed.frames.filter(f => nameOf(f).startsWith('agent:tool-')).length, 0);
   assert.equal(historyPage(index,closed.metadata.context.at(-1).activity.cursor,true).records[0].output.text,'fixture result');
+  const stop = event('agent:cancelled');
+  const pending = event('agent:tool-started',{name:'read_file',toolCallId:'unfinished'});
+  const interrupted = desktopHistory([query,...diagnostic,pending,stop,terminal],nameOf,index);
+  assert.deepEqual(interrupted.frames.filter(f=>nameOf(f).startsWith('agent:tool-')),[pending], 'stopping must not replay already-journaled successful calls twice');
+  assert(interrupted.frames.includes(stop) && interrupted.frames.includes(terminal));
+  assert.equal(historyPage(index,interrupted.metadata.context.at(-1).activity.cursor,true).records.length,1);
   for(const args of [
     [[query,...diagnostic],true], [[event('agent:query',{query:'read this'}),...diagnostic,terminal],false],
     [[query,...diagnostic.slice(0,-1),event('agent:tool-completed',{toolCallId:call.id,rawOutput:'changed',exitCode:0}),terminal],false],
     [[query,diagnostic[0],...diagnostic,terminal],false],
+    [[query,...diagnostic.slice(0,-1),event('agent:tool-completed',{toolCallId:call.id,rawOutput:'fixture result',cancelled:true,exitCode:0}),stop,terminal],false],
+    [[query,...diagnostic.slice(0,-1),event('agent:tool-completed',{toolCallId:call.id,rawOutput:'fixture result',exitCode:1}),stop,terminal],false],
   ]) assert(desktopHistory(args[0],nameOf,index,args[1]).frames.includes(diagnostic[0]));
 });
 

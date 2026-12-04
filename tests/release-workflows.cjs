@@ -118,6 +118,8 @@ test('remote predeployment fails closed without an independent baseline and can 
   assert(checks.steps.some(s => s.electron));
   assert(checks.steps.some(s => s.electron && s.args.includes('tests/electron-queue-actions.cjs') && s.args.includes('--require-remote')), 'remote deployment must verify queue editing, withdrawal and promotion');
   assert(checks.steps.some(s => s.args.includes('remote/render-scroll-webkit.cjs')));
+  assert(checks.steps.some(s => s.args.includes('remote/render-conversation-history.cjs')), 'remote deployment must verify paged history in both browser engines');
+  assert(checks.steps.some(s => s.args.includes('remote/render-project-lifecycle.cjs')), 'remote deployment must verify progress cleanup in both browser engines');
   assert.equal(checks.steps.some(s => s.args.some(a => /deploy|ssh|scp/.test(a))), false);
 });
 

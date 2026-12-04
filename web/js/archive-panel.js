@@ -48,13 +48,18 @@ function createRow(id) {
   const date = create('time', 'archive-date');
   meta.append(cwd, date);
   link.append(title, meta);
-  const restore = create('button', 'p-btn archive-restore');
-  restore.type = 'button';
+  const action = (cls, strokes) => {
+    const b = create('button', `p-btn archive-action ${cls}`);
+    b.type = 'button';
+    b.innerHTML = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${strokes}"/></svg>`;
+    const label = create('span', 'archive-action-label');
+    b.append(label);
+    return [b, label];
+  };
+  const [restore, restoreLabel] = action('archive-restore', 'M5.5 2.5 2.5 5.5l3 3M3 5.5h6a4 4 0 0 1 0 8H7');
   restore.addEventListener('click', () => void restoreSession(id));
-  const remove = create('button', 'archive-delete p-icon-btn danger');
-  remove.type = 'button';
+  const [remove, removeLabel] = action('archive-delete', 'M2.5 4.5h11m-7.5 0V3h4v1.5m2 0-.5 8a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1l-.5-8M6.75 7v3.75M9.25 7v3.75');
   remove.setAttribute('aria-haspopup', 'dialog');
-  remove.innerHTML = '<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5h11m-7.5 0V3h4v1.5m2 0-.5 8a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1l-.5-8M6.75 7v3.75M9.25 7v3.75"/></svg>';
   const cleanup = create('button', 'p-btn archive-cleanup');
   cleanup.type = 'button';
   cleanup.setAttribute('aria-haspopup', 'dialog');
@@ -71,7 +76,7 @@ function createRow(id) {
   error.setAttribute('role', 'status');
   error.id = `archive-row-status-${id}`;
   element.append(link, actions, error);
-  return { element, link, title, cwd, date, restore, remove, cleanup, error };
+  return { element, link, title, cwd, date, restore, restoreLabel, remove, removeLabel, cleanup, error };
 }
 
 function setText(node, text) {
@@ -120,11 +125,13 @@ function render() {
 
     const pending = restoring.has(id);
     const caption = t(pending ? 'archive.restoring' : 'archive.restore');
-    setText(row.restore, caption);
+    setText(row.restoreLabel, caption);
+    row.restore.title = caption;
     row.restore.setAttribute('aria-label', `${caption}: ${title}`);
     // Native disabled would discard keyboard focus during the request.
     if (pending) row.restore.setAttribute('aria-disabled', 'true');
     else row.restore.removeAttribute('aria-disabled');
+    setText(row.removeLabel, t('archive.deleteLabel'));
     row.remove.title = t('archive.delete');
     row.remove.setAttribute('aria-label', `${row.remove.title}: ${title}`);
     if (pending) row.remove.setAttribute('aria-disabled', 'true');

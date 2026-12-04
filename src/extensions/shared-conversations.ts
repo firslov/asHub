@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { openArtifact } from '../artifacts.js';
+import { sharedActivities } from '../services/plugin-activities.js';
 import { taskTerminal, type CollaborationTask } from '../collaboration.js';
 
 type SharedSession = { instanceId: string; kind: string; cwd: string; projectWorker?: boolean; projectTaskProfile?: string };
@@ -158,7 +159,7 @@ export class SharedConversations {
             };
         };
         const session = async (value: unknown) => { if (!sid(value)) throw fail('会话无效'); const s = (await sessions()).find((s: any) => s.instanceId === value); current(); if (!s) throw fail('会话不在授权目录内'); return s; };
-        const groups = async () => { const ids = new Set((await sessions()).map((s: any) => s.instanceId)); return (await json('/api/projects')).map((p: any) => ({ id:p.id, name:p.name, sessionIds: p.sessionIds.filter((s: string) => ids.has(s)), pinnedSessionIds: (p.pinnedSessionIds || []).filter((s: string) => ids.has(s)), activities: (p.activities || []).filter((a: any) => ids.has(a.sessionId)) })).filter((p: any) => p.sessionIds.length); };
+        const groups = async () => { const ids = new Set((await sessions()).map((s: any) => s.instanceId)); return (await json('/api/projects')).map((p: any) => ({ id:p.id, name:p.name, sessionIds: p.sessionIds.filter((s: string) => ids.has(s)), pinnedSessionIds: (p.pinnedSessionIds || []).filter((s: string) => ids.has(s)), activities: sharedActivities(p.activities || [], new Set<string>(p.sessionIds.filter((id: string) => ids.has(id)))) })).filter((p: any) => p.sessionIds.length); };
         const request = async (route: string, body?: any, method = body === undefined ? 'GET' : 'POST') => {
             current(); if (typeof route !== 'string' || !route.startsWith('/') || route.startsWith('//') || route.includes('\\')) throw fail('Unsupported conversation route');
             const u = new URL(route, this.base), p = u.pathname;
@@ -257,10 +258,19 @@ export class SharedConversations {
             }),
             openArtifact: async (id: string, requested: string) => { const s = await session(id); const opened = await openArtifact(s.cwd, requested); try { current(); return opened; } catch (e) { await opened.file.close(); throw e; } },
             image: async (id: string, imageId: string) => { await session(id); if (!new RegExp(`^${id}_img_[a-z0-9]+_[a-z0-9]+$`).test(imageId)) throw fail('图片不属于此对话'); return fetchLocal('/api/uploads/' + imageId); },
-            events: async (id: string, recent: boolean, signal: AbortSignal) => {
+            conversationHistory: async (id: string, mode: unknown, cursor: unknown) => {
+                if ((mode !== 'before' && mode !== 'detail') || typeof cursor !== 'string' || cursor.length > 80 || !/^[A-Za-z0-9_.-]+$/.test(cursor))
+                    throw fail('历史读取参数无效', 400);
+                await session(id);
+                const data = await json(`/${id}/conversation-history?` + new URLSearchParams({ [mode]: cursor }));
+                await session(id);
+                return data;
+            },
+            events: async (id: string, recent: boolean, signal: AbortSignal, paged = false) => {
                 await session(id); const combined = AbortSignal.any([owner, controller.signal, signal]);
                 const abort = new AbortController(), streamSignal = AbortSignal.any([combined, abort.signal]);
-                const response=await fetchLocal(`/events?subs=${id}:all${recent ? '&view=mobile' : ''}`, undefined, 'GET', streamSignal);
+                const view = recent && paged ? ':recent&view=mobile-paged' : `:all${recent ? '&view=mobile' : ''}`;
+                const response=await fetchLocal(`/events?subs=${id}${view}`, undefined, 'GET', streamSignal);
                 if(!response.ok || !response.body) return response;
                 const reader=response.body.getReader(), decoder=new TextDecoder(), encoder=new TextEncoder();let buffer='';
                 const timer=setInterval(()=>{void session(id).catch(()=>abort.abort());},15000);

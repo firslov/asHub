@@ -330,9 +330,18 @@ app.whenReady().then(async () => {
     await js(`document.querySelector(${JSON.stringify(dialog)}).dispatchEvent(new Event('cancel',{cancelable:true}))`);
     assert.equal(await js('archiveDeletes'),0);
     assert.equal(await js(`document.activeElement.matches(${JSON.stringify(button)})`),true);
+    const checkArchiveActions = async () => {
+      const controls = await js(`(()=>{const row=document.querySelector(${JSON.stringify(row(first))});return [...row.querySelectorAll('.archive-action')].map(b=>{
+        const r=b.getBoundingClientRect(),s=getComputedStyle(b);return {label:b.textContent,name:b.getAttribute('aria-label'),svg:b.querySelector('svg')?.getAttribute('aria-hidden'),width:r.width,height:r.height,radius:s.borderRadius,font:s.fontSize,inside:r.right<=row.getBoundingClientRect().right+1};});})()`);
+      assert.deepEqual(controls.map(c=>c.label),['恢复','删除']);
+      assert(controls.every(c=>c.svg==='true' && c.name.includes('归档检查') && c.height>=32 && c.inside));
+      for(const key of ['width','height','radius','font']) assert.equal(controls[0][key],controls[1][key],key);
+    };
+    await checkArchiveActions();
     if (imageDir) fs.writeFileSync(path.join(imageDir,'archive-delete-list.png'),(await win.webContents.capturePage()).toPNG());
     win.setContentSize(320, 780); await wait('innerWidth===320');
     await click('#theme-toggle'); await wait(`document.documentElement.dataset.theme === 'dark'`);
+    await checkArchiveActions();
     await click(button);
     assert.equal(await js(`(()=>{const d=document.querySelector(${JSON.stringify(dialog)});return d.open && d.scrollWidth<=d.clientWidth+1 && d.getBoundingClientRect().right<=innerWidth;})()`),true);
     if (imageDir) fs.writeFileSync(path.join(imageDir,'archive-delete-dark.png'),(await win.webContents.capturePage()).toPNG());

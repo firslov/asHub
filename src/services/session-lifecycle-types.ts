@@ -53,7 +53,7 @@ export interface SessionLifecycleAdapters {
     createCapture: typeof createCapture;
     createCompactionStrategy: typeof createCompactionStrategy;
     withContextLock<T>(session: Session, fn: () => Promise<T>): Promise<T>;
-    rebuildReplay(session: Session, messages: unknown[], entryIds?: (string | null)[]): Promise<void>;
+    publishCompaction(session: Session, messages: unknown[]): Promise<void>;
     synthesizeBranchFrames(session: Session, messages: unknown[], entryIds?: (string | null)[]): string[];
     migrateLegacyQueryTags(session: Session): boolean;
     tagLastQueryFrame(session: Session): Promise<void>;

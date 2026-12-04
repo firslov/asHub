@@ -33,13 +33,100 @@
   }
   registry.register('image', {accept: name => /\.(png|jpe?g|gif|webp|bmp|avif)$/i.test(name), limit:16*1024*1024, render:renderImage});
   registry.register('svg-image', {accept: name => /\.svg$/i.test(name), limit:2*1024*1024, render:renderImage});
+  // Parse in an inert template, then copy only document content into a new tree.
+  // Never mount attachment markup, CSS, IDs, classes or resource URLs in the app.
+  const readingTags = new Set('div section article p h1 h2 h3 h4 h5 h6 span strong b em i small mark u s del ins sub sup abbr bdi bdo q cite blockquote pre code samp kbd ol ul li dl dt dd table caption thead tbody tfoot tr th td figure figcaption details summary br wbr hr time a'.split(' '));
+  const readingGroups = new Set('main header footer aside nav address hgroup picture center'.split(' '));
+  // A BOM is authoritative. For HTML only, also honor an early charset from
+  // the file itself (e.g. Chinese spreadsheet exports); never guess by locale.
+  function decodeText(bytes, html) {
+    if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder('utf-16le').decode(bytes);
+    if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder('utf-16be').decode(bytes);
+    const utf8BOM = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+    if (html && !utf8BOM) {
+      const prefix = document.createElement('template');
+      prefix.innerHTML = String.fromCharCode(...bytes.subarray(0,1024));
+      for (const meta of prefix.content.querySelectorAll('meta')) {
+        const pragma = meta.getAttribute('http-equiv')?.trim().toLowerCase() === 'content-type';
+        const label = meta.getAttribute('charset') ?? (pragma && /(?:^|;)\s*charset\s*=\s*["']?([^;\s"']+)/i.exec(meta.content)?.[1]);
+        if (!label) continue;
+        try {
+          const decoder = new TextDecoder(label.trim().toLowerCase() === 'x-user-defined' ? 'windows-1252' : label);
+          // UTF-16 declared in ASCII markup is treated as UTF-8 by web browsers.
+          if (decoder.encoding.startsWith('utf-16')) break;
+          return decoder.decode(bytes);
+        } catch { /* Unknown label: try the next declaration, then UTF-8. */ }
+      }
+    }
+    return new TextDecoder().decode(bytes);
+  }
+  function staticHtml(c, text) {
+    const input = document.createElement('template'); input.innerHTML = text;
+    const view = c.element('article', 'artifact-preview-markdown artifact-preview-html');
+    // Budget the inert tree first, before creating a second DOM or chart URLs.
+    let nodes = 0, images = 0;
+    const walker = document.createTreeWalker(input.content, NodeFilter.SHOW_ALL);
+    for (let n; (n = walker.nextNode());) {
+      if (n.localName === 'svg' || (n.localName === 'img' && /^data:/i.test(n.getAttribute('src') || ''))) images++;
+      if (++nodes > 30000 || images > 256) {
+        view.append(c.element('p','artifact-preview-status',c.w.htmlComplex)); return view;
+      }
+    }
+    function append(parent, src) {
+      if (src.nodeType === Node.TEXT_NODE) { parent.append(document.createTextNode(src.data)); return; }
+      if (src.nodeType !== Node.ELEMENT_NODE || src.hasAttribute('hidden')) return;
+      const tag = src.localName, html = src.namespaceURI === 'http://www.w3.org/1999/xhtml';
+      if ((tag === 'svg' && src.namespaceURI === 'http://www.w3.org/2000/svg') || (html && tag === 'img')) {
+        const alt = tag === 'svg' ? src.querySelector('title')?.textContent || '' : src.getAttribute('alt') || '';
+        let blob;
+        if (tag === 'svg') { // As with standalone SVG, use inert image decoding, never live vector markup.
+          blob = new Blob([new XMLSerializer().serializeToString(src)], {type:'image/svg+xml'});
+        } else {
+          const embedded = /^data:image\/(png|jpeg|gif|webp|bmp|avif);base64,([a-z\d+/=\s]+)$/i.exec(src.getAttribute('src') || '');
+          if (embedded) try {
+            const data = Uint8Array.from(atob(embedded[2]), ch => ch.charCodeAt(0));
+            blob = new Blob([data], {type:'image/' + embedded[1].toLowerCase()});
+          } catch { /* Keep the accessible description when an embedded image is invalid. */ }
+        }
+        if (!blob) { if (alt) parent.append(document.createTextNode(alt)); return; }
+        const image = c.element('img'); image.alt = alt;
+        const url = URL.createObjectURL(blob); c.cleanup(() => URL.revokeObjectURL(url));
+        image.src = url; parent.append(image); return;
+      }
+      if (!html) return;
+      // Spreadsheet exports and component-based reports often wrap ordinary
+      // values in these tags. Keep visible children, never instantiate the wrapper.
+      if (tag === 'data' || tag === 'font' || tag.includes('-')) {
+        for (const child of src.childNodes) append(parent,child);
+        return;
+      }
+      if (!readingTags.has(tag) && !readingGroups.has(tag)) return;
+      const el = document.createElement(readingGroups.has(tag) ? 'div' : tag);
+      if (['ltr','rtl','auto'].includes(src.getAttribute('dir'))) el.dir = src.getAttribute('dir');
+      if (tag === 'th' || tag === 'td') { el.colSpan = src.colSpan; el.rowSpan = src.rowSpan; if (tag === 'th') el.scope = src.scope; }
+      if (tag === 'ol') { if (src.hasAttribute('start')) el.start = src.start; el.reversed = src.reversed; }
+      if (tag === 'li' && src.hasAttribute('value')) el.value = src.value;
+      if (tag === 'details') el.open = src.open;
+      if (tag === 'a') {
+        const href = src.getAttribute('href') || '';
+        if (/^https?:\/\//i.test(href)) { el.href = href; el.target = '_blank'; el.rel = 'noopener noreferrer'; }
+      }
+      parent.append(el);
+      for (const child of src.childNodes) append(el,child);
+    }
+    for (const node of input.content.childNodes) append(view,node);
+    if (!view.textContent.trim() && !view.querySelector('img,hr')) {
+      view.replaceChildren(c.element('p','artifact-preview-status',c.w.htmlEmpty));
+    }
+    return view;
+  }
   registry.register('text', {
     accept: name => /\.(txt|md|markdown|csv|tsv|json|jsonl|yaml|yml|xml|log|js|mjs|cjs|ts|tsx|jsx|css|html?|py|sh|bash|zsh|sql|rs|go|java|c|h|cpp|toml|ini|cfg)$/i.test(name) || /^(license|readme|dockerfile|makefile)$/i.test(name), limit:2*1024*1024,
     async render(c) {
       const bytes = new Uint8Array(await c.blob.arrayBuffer());
-      const bom16 = bytes[0] === 255 && bytes[1] === 254 ? 'utf-16le' : bytes[0] === 254 && bytes[1] === 255 ? 'utf-16be' : 'utf-8';
-      const text = new TextDecoder(bom16).decode(bytes); if (text.includes('\0')) throw Error(c.w.invalid);
       if (!c.current()) return;
+      const html = /\.html?$/i.test(c.name);
+      const text = decodeText(bytes, html); if (text.includes('\0')) throw Error(c.w.invalid);
       const pre = c.element('pre', 'artifact-preview-text', text); c.body.append(pre);
       const search = c.element('input'); search.type = 'search'; search.placeholder = c.w.search; search.setAttribute('aria-label', c.w.search); c.toolbar.append(search);
       let index = -1;
@@ -61,15 +148,31 @@
       };
       search.addEventListener('input', () => {index=-1; find();}); search.addEventListener('keydown', e => {if(e.key==='Enter'){e.preventDefault();find();}});
       const copy = c.button(c.toolbar, c.w.copy, async () => { await navigator.clipboard.writeText(text); copy.textContent = c.w.copied; });
-      if (/\.(md|markdown)$/i.test(c.name) && globalThis.marked && globalThis.DOMPurify) {
-        const rendered = c.element('article', 'artifact-preview-markdown');
+      let rendered;
+      if (html) rendered = staticHtml(c, text);
+      else if (/\.(md|markdown)$/i.test(c.name) && globalThis.marked && globalThis.DOMPurify) {
+        rendered = c.element('article', 'artifact-preview-markdown');
         rendered.innerHTML = DOMPurify.sanitize(marked.parse(text), {FORBID_TAGS:['img','svg','style','iframe','object','embed','form','input','video','audio'], FORBID_ATTR:['style','id','name']});
         for (const a of rendered.querySelectorAll('a')) {
           if (!/^https?:\/\//i.test(a.getAttribute('href') || '')) a.removeAttribute('href');
           else { a.target='_blank'; a.rel='noopener noreferrer'; }
         }
-        c.body.append(rendered); pre.hidden=true; search.hidden=true;
-        const toggle = c.button(c.toolbar, c.w.source, () => {pre.hidden=!pre.hidden; rendered.hidden=!rendered.hidden; search.hidden=pre.hidden; toggle.textContent=pre.hidden ? c.w.source : c.w.reading;});
+      }
+      if (rendered) {
+        c.body.append(rendered);
+        const hint = html ? c.element('span','artifact-preview-hint',c.w.htmlHint) : null;
+        if (hint) c.toolbar.append(hint);
+        const scrollTop = [0,0];
+        const setSource = source => {
+          rendered.hidden = source; pre.hidden = search.hidden = !source;
+          if (html) { hint.hidden = source; copy.hidden = !source; }
+          toggle.textContent = toggle.title = source ? (html ? c.w.webPreview : c.w.reading) : (html ? c.w.htmlSource : c.w.source);
+        };
+        const toggle = c.button(c.toolbar, '', () => {
+          const next = pre.hidden; scrollTop[Number(!next)] = c.body.scrollTop;
+          setSource(next); c.body.scrollTop = scrollTop[Number(next)];
+        });
+        setSource(false);
       }
     }
   });

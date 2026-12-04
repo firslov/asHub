@@ -110,7 +110,7 @@ app
       assert.equal(installer.status(job.id).state, 'succeeded', installer.status(job.id).error);
       const projectDir = path.join(root,'examples/extensions/project-management');
       const projectZip = process.env.ASHUB_PROJECT_TEST_ZIP ? fs.readFileSync(process.env.ASHUB_PROJECT_TEST_ZIP) :
-        zip(Object.fromEntries(['package.json','index.mjs','work.mjs','continuation.mjs','ashub-plugin.json','README.md'].map(f=>[f,fs.readFileSync(path.join(projectDir,f),'utf8')])));
+        zip(Object.fromEntries(['package.json','index.mjs','work.mjs','iteration.mjs','results.mjs','continuation.mjs','ashub-plugin.json','README.md'].map(f=>[f,fs.readFileSync(path.join(projectDir,f),'utf8')])));
       const projectPreview = await installer.preview(projectZip);
       assert(projectPreview.canInstall);
       const projectJob = installer.confirm(projectPreview.token);

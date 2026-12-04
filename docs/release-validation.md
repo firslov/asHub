@@ -7,12 +7,15 @@ sources do not need to be committed to the application repository.
 ## Desktop
 
 `npm run check:core` runs the existing core regressions, architecture and host
-contracts, HTTP integration, scheduled-task authorization/lifecycle and network
-checks. `Core checks` runs it for pull requests and main, alongside desktop
+contracts, HTTP integration, scheduled-task authorization/lifecycle, network
+checks and the plugin runtime suite (`tests/plugins.mjs`). The project-plugin
+fixtures install the files declared by the package, not just its session entry. `Core checks` runs it for pull requests and main, alongside desktop
 architecture, queue and scheduled-task UI tests. Kernel compatibility continues
 to run on macOS, Windows and Linux. The queue UI test always validates desktop
 behavior; its remote section is skipped only when the website is absent from
 a core-only checkout.
+
+For a machine-checkable handoff, run `npm run check:core -- --receipt=core-result.json` in an isolated checkout, using a **new** path in an existing directory. The gate still displays full logs and stops at the first failure; the optional receipt records the run ID and each real stage as `passed`, `failed` or `not_run`, with timings for attempted stages. It publishes complete JSON without replacing another run, then prints the SHA-256 of those bytes. A process killed before publication has no confirmed receipt. A passing stage does not prove each test ran, and this receipt alone does not attest a source revision or authorize release. The [pinned evidence workflow](python-workflows.md#fixed-evidence-without-a-model) can check it without forwarding the full log.
 
 `Release` waits for Core checks, Kernel compatibility and Windows compatibility.
 All jobs check out one immutable source commit and apply the same validated

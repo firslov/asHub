@@ -386,6 +386,41 @@ kbd {
 .extension-resource-actions > button { flex:1 1 100px; min-width:0; }
 .extension-resource-actions > button:only-child { flex:0 1 auto; }
 .extension-resource button { line-height:1.4; overflow-wrap:anywhere; }
+/* A filter uses an existing action. Counts are quiet, the current view stays
+   keyboard focusable, and pagination/cleanup have their own space. */
+.resource-view-filters { display:inline-flex; align-items:center; flex:0 1 auto; max-width:100%; flex-wrap:wrap; gap:2px; padding:3px; border-radius:var(--radius-md); background:var(--bg2); }
+.resource-view-filter { display:inline-flex; align-items:baseline; justify-content:center; gap:6px; min-height:30px; padding:4px 9px; border:1px solid transparent; border-radius:var(--radius-sm); background:transparent; color:var(--text-dim); font:inherit; font-size:var(--fs-sm); cursor:pointer; }
+.resource-view-filter:not(:disabled):hover { color:var(--text); }
+.resource-view-filter[aria-pressed="true"] { background:var(--bg-elevated); border-color:var(--border-light); color:var(--text); font-weight:600; box-shadow:var(--shadow-control); cursor:default; }
+.resource-view-filter:disabled { opacity:.62; cursor:default; }
+.resource-view-filter-count { font-size:var(--fs-xs); font-variant-numeric:tabular-nums; color:var(--text-dim); }
+.extension-resource-actions:has(> .resource-view-filters) { align-items:center; gap:6px 10px; }
+.extension-resource-actions:has(> .resource-view-filters) > .extension-resource-action { flex:0 1 auto; }
+/* A scoped resource may offer record cleanup. Selection is explicit, local to
+   one page, and replaces navigation so the selected set never spans pages. */
+.extension-resource-actions > .resource-selection-entry { flex:0 0 auto; margin-inline-start:auto; background:transparent; box-shadow:none; }
+.resource-selection-toolbar { position:sticky; inset-block-start:0; z-index:1; display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; background:var(--bg); padding:6px 2px 10px; border-block-end:1px solid var(--border-light); }
+.resource-selection-all, .resource-selection-item { display:inline-flex; align-items:center; gap:8px; min-height:32px; cursor:pointer; }
+.resource-selection-all, .resource-selection-count, .resource-selection-locked { font-size:var(--fs-xs); color:var(--text-dim); }
+.resource-selection-count { flex:1 1 auto; font-variant-numeric:tabular-nums; }
+.resource-selection-commands { display:flex; align-items:center; gap:6px; margin-inline-start:auto; }
+.resource-selection-toolbar button { min-height:32px; padding:5px 10px; }
+@container (max-width:340px) {
+  .resource-selection-toolbar { display:grid; grid-template-columns:minmax(0,1fr) auto; grid-template-areas:'all commands' 'count commands'; gap:0 6px; }
+  .resource-selection-all { grid-area:all; min-height:27px; }
+  .resource-selection-count { grid-area:count; }
+  .resource-selection-commands { grid-area:commands; }
+}
+.resource-selection-toolbar input, .resource-selection-item input { flex:none; margin:0; width:16px; height:16px; accent-color:var(--accent-dim); }
+.resource-selection-item { max-width:100%; }
+.resource-selection-item span { min-width:0; overflow-wrap:anywhere; }
+.resource-selection-locked { display:inline-block; font-weight:400; margin-inline-start:8px; }
+.resource-selection-reload { align-self:flex-start; }
+.resource-row-tools { grid-area:conversation; justify-self:start; align-self:center; display:flex; align-items:center; flex-wrap:wrap; gap:2px 10px; min-width:0; }
+.resource-row-tools > .extension-resource-link { display:inline-flex; align-items:center; min-height:32px; margin:0; color:var(--text-dim); }
+.resource-row-tools > .extension-resource-link:hover { color:var(--text); }
+.resource-delete-one { min-height:32px; padding:3px 5px; font:inherit; font-size:var(--fs-xs); color:var(--text-dim); border:0; border-radius:var(--radius-sm); background:transparent; cursor:pointer; }
+.resource-delete-one:is(:hover,:focus-visible) { color:var(--error); background:var(--error-bg); }
 .extension-resource-note,.extension-resource-detail { color:var(--text-dim); font-size:var(--fs-sm); line-height:1.7; white-space:pre-wrap; overflow-wrap:anywhere; margin:0; }
 .extension-resource-note { padding-bottom:16px; border-bottom:1px solid var(--border-light); }
 .extension-resource-row { position:relative; padding:18px 0; border-bottom:1px solid var(--border-light); }

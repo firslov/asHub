@@ -1084,6 +1084,7 @@
 .compaction-marker .cm-metrics{font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .compaction-marker .cm-details{padding:10px 0 4px;overflow-wrap:anywhere}
 .compaction-marker dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 18px;margin:0}
+.compaction-marker dl+dl{margin-top:10px;padding-top:10px;border-top:1px solid var(--border,var(--line))}
 .compaction-marker dt{opacity:.75}
 .compaction-marker dd{margin:0;font-variant-numeric:tabular-nums}
 .compaction-marker .cm-details p{margin:12px 0 0;font-size:11px;opacity:.75}

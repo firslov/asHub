@@ -19,12 +19,18 @@
 .archive-title { font-size: var(--fs-md); }
 .archive-meta { display: flex; min-width: 0; gap: 8px; font-size: var(--fs-xs); color: var(--text-dim); }
 .archive-date { flex: none; font-variant-numeric: tabular-nums; }
-.archive-actions { display: flex; align-items: center; gap: 4px; }
+.archive-actions { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; align-items: center; gap: 4px; }
 .archive-actions [hidden] { display: none; }
 .archive-history[aria-disabled="true"] { cursor: default; color: var(--text-dim); }
-.archive-actions .archive-delete { width: 30px; height: 30px; flex: none; }
+.archive-actions .archive-action {
+  min-height: 32px; gap: 5px; padding: 4px 7px; white-space: nowrap;
+  font-size: var(--fs-xs); background: transparent; border-color: var(--border-light); box-shadow: none;
+}
+.archive-actions .archive-delete:is(:hover, :focus-visible):not([aria-disabled="true"]) {
+  color: var(--error); background: var(--error-bg); border-color: var(--error-border);
+}
 .archive-actions [aria-disabled="true"] { opacity: .55; cursor: wait; }
-.archive-actions .archive-delete[aria-disabled="true"]:hover { background: transparent; color: var(--text-dim); }
+.archive-actions .archive-action[aria-disabled="true"]:hover { background: transparent; color: var(--text-dim); border-color: var(--border-light); }
 #sidebar-action-detail { overflow-wrap: anywhere; }
 .archive-row-error { grid-column: 1 / -1; padding-inline: 4px; color: var(--error); font-size: var(--fs-xs); }
 #archive-preview { overscroll-behavior: contain; overflow-wrap: anywhere; }

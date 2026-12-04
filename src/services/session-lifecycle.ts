@@ -34,7 +34,7 @@ async function initializeSession(
   worker?: true,
 ): Promise<Session> {
   const { directory: SESSIONS_DIR, metadataPath: sessionMetaPath, saveMetadata: saveSessionMeta, deleteFiles: deleteSessionFiles } = adapters.persistence;
-  const { Store: SessionStore, createCapture, createCompactionStrategy, withContextLock, rebuildReplay, synthesizeBranchFrames } = adapters.history;
+  const { Store: SessionStore, createCapture, createCompactionStrategy, withContextLock, publishCompaction, synthesizeBranchFrames } = adapters.history;
   const { routeEvent, pushFrame, sseFrame, parseFrameName } = adapters.events;
   const { syncAutoApprove, writeNetworkPolicy } = adapters.configuration;
   const { stopIdleWatchdog, releaseClosedReplay } = adapters.runtime;
@@ -84,8 +84,8 @@ async function initializeSession(
         () => session?.store ?? null,
         () => session?.capture ?? null,
         (msg) => console.error(`[hub] ${id}: ${msg}`),
-        async (liveView, entryIds) => {
-          if (session) await rebuildReplay(session, liveView, entryIds);
+        async liveView => {
+          if (session) await publishCompaction(session, liveView);
         },
         // Run the strategy's tree mutations under this session's contextLock
         // so auto-compaction can't interleave with rewind/drop/fork.

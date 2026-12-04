@@ -15,6 +15,61 @@ function fixture() {
     const call = async (body, id = 'main') => { const r = req(body, '/api/plugin-resources/plugin/' + id, 'POST'), s = new Res(); await ui.handle(r, s, async () => JSON.stringify(body)); return { status: s.statusCode, value: s.json() }; };
     return { e, ui, messages, life, plugin, call, commits: () => commits };
 }
+test('retiring dynamic project resources releases their plugin abort listeners before shutdown', () => {
+    const f = fixture(), { getEventListeners } = require('node:events');
+    try {
+        const api = f.ui.bind('plugin', f.plugin.signal), count = () => getEventListeners(f.plugin.signal, 'abort').length, initial = count();
+        const resource = { view: () => ({}), prepare: () => ({ execute: () => ({}) }) };
+        let previous;
+        for (let i = 0; i < 24; i++) { previous = api.register('progress-project-owner', resource); previous(); previous(); }
+        assert.equal(count(), initial);
+        api.register('progress-project-owner', {...resource, remote:{conversationId:()=> 'aaaa',actions:[]}});
+        previous(); assert.equal(f.ui.catalog().length, 1, 'disposing an old registration must not remove its replacement');
+        f.plugin.abort(); assert.deepEqual(Array.from(f.ui.catalog()), []);
+    } finally { f.messages.close(); }
+});
+test('project progress placement joins the live resource catalog to shared project membership', async () => {
+    const f = fixture(), {DevicePublisher} = await import('../examples/extensions/multi-machine/publisher.mjs');
+    try {
+        const publisher = new DevicePublisher({dataDir:f.e.dir,access:true});
+        publisher.config = {enabled:true};
+        const api = f.ui.bind('plugin',f.plugin.signal), project = {id:'alpha',name:'Alpha',sessionIds:['aaaa']};
+        let sessions = [{instanceId:'aaaa',projectId:'alpha'}], bound = 'aaaa';
+        const placement = {kind:'project-progress',projectId:'alpha'};
+        const register = (id, extra) => api.register(id,{view:()=>({}),prepare:()=>({execute:()=>({})}),
+            remote:{conversationId:()=>bound,actions:['browse'],...extra}});
+        const dispose = register('work-board',{placement});
+        const disposeLegacy = register('progress-alpha-aaaa',{});
+        publisher.sessions = async () => sessions;
+        publisher.local = async route => route === '/api/projects' ? [project] : f.ui.catalog();
+        const sources = async () => (await publisher.groups(publisher.generation,true))[0]?.progressSources;
+        assert.deepEqual(await sources(),[
+            {pluginId:'plugin',resourceId:'work-board',sessionId:'aaaa',placement},
+            {pluginId:'plugin',resourceId:'progress-alpha-aaaa',sessionId:'aaaa'}]);
+        const removeBoard=api.register('desktop-board',{projectScoped:true,placement:'project-progress',view:()=>({}),prepare:()=>({})});
+        project.activities=[{id:'hint',sessionId:'aaaa',pluginId:'plugin',label:'private approval',progress:{resourceId:'desktop-board',running:2,confirmation:3,approvalSessions:[{sessionId:'aaaa',count:1},{sessionId:'private',count:2}]}}];
+        const projected=(await publisher.groups(publisher.generation,true))[0];assert.deepEqual(projected.progressSources[0].progress,{running:2,confirmation:1});assert.equal(projected.progressSources[1].progress,undefined);assert.doesNotMatch(JSON.stringify(projected),/private|approvalSessions/);
+        project.activities[0].pluginId='different';assert.equal((await sources())[0].progress,undefined);
+        delete project.activities;removeBoard();bound = null; assert.equal(await sources(),undefined);
+        bound = 'aaaa'; sessions[0].projectId = 'other'; assert.equal(await sources(),undefined);
+        sessions[0].projectId = 'alpha'; dispose(); assert.deepEqual((await sources()).map(e=>e.resourceId),['progress-alpha-aaaa']);
+        sessions = []; assert.equal(await sources(),undefined);
+        sessions = [{instanceId:'aaaa',projectId:'alpha'}]; disposeLegacy();
+        const wrong = register('progress-alpha-aaaa',{placement:{...placement,projectId:'elsewhere'}});
+        assert.equal(await sources(),undefined,'an explicit project overrides a legacy-looking ID'); wrong();
+        register('progress-alpha-aaaa',{placement:null}); assert.equal(await sources(),undefined);
+        f.plugin.abort(); assert.equal(f.ui.catalog().length,0);
+    } finally { f.messages.close(); }
+});
+test('a temporarily unavailable optional resource does not hide another plugin’s shared panel', () => {
+    const f = fixture(), regular = {view:()=>({}), prepare:()=>({execute:()=>({})})}; let available = false;
+    try {
+        f.ui.bind('plugin',f.plugin.signal).register('progress-one',{...regular,remote:{conversationId(){if(!available)throw Error('fixture offline');return 'bbbb';},actions:[]}});
+        f.ui.bind('next',f.plugin.signal).register('progress-two',{...regular,remote:{conversationId:()=>'aaaa',actions:[]}});
+        assert.deepEqual(JSON.parse(JSON.stringify(f.ui.catalog())),[{pluginId:'next',resourceId:'progress-two',sessionId:'aaaa'}]);
+        available=true;assert.deepEqual(Array.from(f.ui.catalog(), e=>e.resourceId),['progress-one','progress-two']);
+    } finally { f.messages.close(); }
+});
 test('confirmation is scoped to a resource, expires, and plugin disposal invalidates pending approval', async () => {
     const f = fixture(), a = await f.call({ action: 'create', values: {} });
     assert(a.value.confirmation);

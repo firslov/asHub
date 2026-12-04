@@ -8,12 +8,15 @@ function method(file,name,context){
  return vm.runInContext(ts.transpileModule('({'+found.getText(sf)+'})['+JSON.stringify(name)+']',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,context);
 }
 function session(){
- const e=env({modules:{'./scroll.js':{maybeScroll(){}},'../i18n.js':{t:key=>key}},globals:{STATE_DEFAULTS:{replaying:false},hideUsage(){},discardPendingThinking(){},resetActivity(){},hidePageLoader(){},onReplayDone(){}}});
+ const e=env({modules:{'./scroll.js':{maybeScroll(){}},'../i18n.js':{t:key=>key}},globals:{STATE_DEFAULTS:{replaying:false},hideUsage(){},discardPendingThinking(){},resetActivity(){},hidePageLoader(){},resumeLiveThinking(current){assert(current===s,'replay resumed thinking for the wrong view');},onReplayDone(){}}});
+ e.load('web/js/conversation-presentation.js');
  e.context.createLiveOutputState=e.load('web/js/stream/live-output.js').createLiveOutputState;
  const stream=new El();Object.defineProperty(stream,'innerHTML',{set(){this.children=[]}});
  stream.querySelector=()=>null;
  const empty=new El(),loading=new El();empty.hidden=true;loading.hidden=false;
- const s={state:{replaying:true,cwd:'/project',contextWindow:128000},streamEl:stream,emptyStateEl:empty,loadingEl:loading,pillEl:new El()};
+ const s={state:{replaying:true,cwd:'/project',contextWindow:128000},streamEl:stream,emptyStateEl:empty,loadingEl:loading,pillEl:new El(),
+  clearConversationHistory:method('web/js/session-view.js','clearConversationHistory',e.context),
+  restoreHistoryOnReveal:method('web/js/session-view.js','restoreHistoryOnReveal',e.context)};
  return {e,s,reset:method('web/js/session-view.js','resetForBranchSwitch',e.context),finish:method('web/js/session-view.js','_finishReplayInsert',e.context)};
 }
 function panels(){

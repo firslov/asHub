@@ -633,21 +633,29 @@ test('3C counts provider-reported tokens across model policies without estimatin
 
 test('summary uses the provider usage frame even when it follows the final text frame', async () => {
   const observed = [];
-  let finishReason = 'stop';
+  let finishReason = 'stop', afterUsage = () => {};
   const client = { async stream() {
     return (async function* () {
       yield { choices:[{ delta:{ content:'{}' }, finish_reason:finishReason }] };
       yield { choices:[], usage:{ prompt_tokens:8, completion_tokens:2 } };
+      afterUsage();
     })();
   } };
-  const run = () => generateSummary(client,[{ role:'user', content:'test' }],new AbortController().signal, {
+  const run = (controller = new AbortController()) => generateSummary(client,[{ role:'user', content:'test' }],controller.signal, {
     onUsage:usage=>observed.push(usage),
   });
   assert.equal(await run(), '{}');
   assert.deepEqual(observed,[{ inputTokens:8, outputTokens:2 }]);
   finishReason = 'length';
-  await assert.rejects(run(), /Incomplete summary/);
-  assert.deepEqual(observed,[{ inputTokens:8, outputTokens:2 }, { inputTokens:8, outputTokens:2 }]);
+  await assert.rejects(run(), {reason:'token-limit'});
+  assert.equal(observed.length,2);
+  afterUsage = () => { throw Error('socket closed before EOF'); };
+  await assert.rejects(run(), {reason:'token-limit'});
+  assert.deepEqual(observed,Array(3).fill({inputTokens:8,outputTokens:2}));
+  const controller = new AbortController();
+  afterUsage = () => controller.abort(Error('explicit cancellation'));
+  await assert.rejects(run(controller), /explicit cancellation/);
+  assert.equal(observed.length,3);
 });
 
 test('a failed statistics write preserves the paid reply, the durable allowance and the grant', async t => {

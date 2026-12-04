@@ -13,6 +13,9 @@
 .project-group:has(.project-toggle[aria-expanded="true"]) { margin-block-end:10px; }
 /* Keep the count and status columns steady when a project's actions appear. */
 .project-heading { display:grid; grid-template-columns:minmax(0,1fr) var(--project-action-size); align-items:center; gap:2px; }
+.project-heading.has-workflows { grid-template-columns:minmax(0,1fr) var(--project-workflow-size,var(--project-action-size)) var(--project-action-size); }
+.project-heading > .project-sidebar-progress { grid-column:2; }
+.project-heading.has-workflows > .project-more { grid-column:3; }
 .project-toggle {
   display:grid; grid-template-columns:12px minmax(0,1fr) auto 12px; align-items:center; gap:5px;
   min-height:32px; min-width:0; padding:4px 3px 4px 6px; border:0; border-radius:var(--radius-sm);
@@ -53,62 +56,61 @@
 .project-field { display:flex; flex-direction:column; gap:8px; font-size:var(--fs-sm); }
 .project-dialog .p-input { width:100%; box-sizing:border-box; flex-shrink:0; }
 .project-dialog .project-note { margin:0; }
-/* Secondary navigation in the project editor; save and delete stay in the footer. */
-.project-progress-button:not([hidden]) {
-  display:grid; grid-template-columns:30px minmax(0,1fr) 12px; align-items:center; gap:10px;
-  flex-shrink:0; min-height:52px; padding:7px 12px; text-align:start;
-  border:1px solid var(--border-light); border-radius:var(--radius-md); background:var(--bg2);
-  color:var(--text); font:inherit; cursor:pointer;
-  transition:background var(--dur-fast), border-color var(--dur-fast);
+.project-progress-dialog { width:min(560px, calc(100vw - 24px)); }
+.project-progress-dialog .project-form { padding:0; gap:0; overflow:hidden; }
+.project-progress-dialog .project-dialog-head {
+  flex-shrink:0; align-items:flex-start; padding:16px clamp(14px,4vw,22px) 12px;
+  border-block-end:1px solid var(--border-light);
 }
-.project-progress-button:hover:not(:disabled) { background:var(--bg3); border-color:var(--border); }
-.project-progress-icon { display:grid; place-items:center; inline-size:30px; block-size:30px; border-radius:var(--radius-sm); background:var(--accent-soft); color:var(--accent-dim); }
-.project-progress-label { display:grid; gap:1px; min-width:0; line-height:1.45; overflow-wrap:anywhere; }
-.project-progress-label-title { font-size:var(--fs-sm); font-weight:600; }
-.project-progress-hint { color:var(--text-dim); font-size:var(--fs-xs); }
-.project-progress-arrow { justify-self:center; inline-size:6px; block-size:6px; border:solid currentColor; border-width:1px 1px 0 0; color:var(--text-dim); transform:rotate(45deg); }
-.project-progress-arrow:dir(rtl) { transform:rotate(-135deg); }
-
-.project-progress-dialog { width:min(560px, calc(100vw - 32px)); }
-.project-progress-dialog .project-form { gap:12px; }
-.project-progress-dialog .project-dialog-head { flex-shrink:0; }
-.project-progress-content { min-height:0; overflow:auto; padding:3px 4px 8px; container-type:inline-size; }
-.project-progress-content > .extension-resource { gap:14px; }
-.project-progress-content .extension-resource-note {
-  padding:10px 12px; background:var(--bg2); border:1px solid var(--border-light); border-radius:var(--radius-sm);
+.project-progress-heading { min-width:0; overflow-wrap:anywhere; }
+.project-progress-project { margin:2px 0 0; color:var(--text-dim); font-size:var(--fs-sm); line-height:1.45; }
+.project-progress-dialog .project-dialog-head > .project-manage { flex:none; }
+.project-progress-content {
+  min-height:0; overflow:auto; padding:12px clamp(14px,4vw,22px) 16px; container-type:inline-size;
 }
+.project-progress-content > .extension-resource { gap:12px; }
+.project-progress-content .extension-resource-actions > .resource-selection-entry:not(:hover) {
+  color:var(--text-dim); background:transparent; border-color:transparent; box-shadow:none;
+}
+.project-progress-content .extension-resource-note { padding:5px 0; border:0; color:var(--text-dim); }
+.project-progress-content .extension-resource-section-title {
+  margin:12px 0 2px; font-size:var(--fs-xs); font-weight:600; color:var(--text-dim); overflow-wrap:anywhere;
+}
+.project-progress-content .extension-resource-section:first-child > .extension-resource-section-title { margin-block-start:0; }
 .project-progress-content .extension-resource-row {
-  display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:start; gap:8px 12px;
+  display:grid; grid-template-columns:minmax(0,1fr) minmax(0,max-content); align-items:start; gap:5px 10px;
   grid-template-areas:'title status' 'detail detail' 'conversation action';
-  padding-block:16px; border-color:var(--border-light);
+  padding-block:12px; border-color:var(--border-light);
 }
-.project-progress-content .extension-resource-row:first-child { padding-block-start:4px; }
+.project-progress-content .extension-resource-row:first-child { padding-block-start:6px; }
 .project-progress-content .extension-resource-row:last-child { padding-block-end:3px; }
-.project-progress-content .extension-resource-row > .extension-resource-title { grid-area:title; margin:0; }
-.project-progress-content .extension-resource-row > .extension-resource-detail { grid-area:detail; }
+.project-progress-content .extension-resource-row > .extension-resource-title { grid-area:title; min-width:0; margin:0; }
+.project-progress-content .extension-resource-row > .extension-resource-detail { grid-area:detail; min-width:0; }
 .project-progress-content .extension-resource-status {
-  grid-area:status; justify-self:end; margin:0; padding:3px 8px; border-radius:var(--radius-sm);
-  background:var(--bg2); color:var(--text-mid); font-size:var(--fs-xs); line-height:1.5;
+  grid-area:status; justify-self:end; max-inline-size:14em; margin:2px 0 0;
+  color:var(--text-mid); font-size:var(--fs-xs); line-height:1.5;
 }
 .project-progress-content .extension-resource-row > .extension-resource-link {
   grid-area:conversation; justify-self:start; align-self:center; display:inline-flex; align-items:center;
-  margin:4px 0 0; min-height:34px; overflow-wrap:anywhere; color:var(--text-dim);
+  margin:0; min-height:34px; overflow-wrap:anywhere; color:var(--text-dim);
 }
 .project-progress-content .extension-resource-row > .extension-resource-link:hover { color:var(--text); }
 .project-progress-content .extension-resource-row > .extension-resource-action {
-  grid-area:action; justify-self:end; margin-block-start:4px; min-height:34px; padding:5px 11px;
+  grid-area:action; justify-self:end; min-height:34px; max-inline-size:100%; padding:5px 10px;
   background:transparent; box-shadow:none; border-color:var(--border-mid); color:var(--text); font-size:var(--fs-sm);
 }
 .project-progress-content .extension-resource-row > .extension-resource-action:hover:not(:disabled) {
   background:var(--accent-soft); border-color:var(--accent-border); color:var(--text);
 }
-.project-progress-content .extension-resource-confirm { justify-content:flex-end; }
-.project-progress-content .extension-resource-confirm > button { flex:0 0 auto; }
+.project-progress-content .extension-resource-confirm { justify-content:flex-end; padding-block-start:10px; }
+.project-progress-content .extension-resource-confirm > button { flex:0 1 auto; max-inline-size:100%; }
+.project-progress-content .extension-authorization-details { min-width:0; overflow-wrap:anywhere; }
+.project-progress-content > .plugins-message { overflow-wrap:anywhere; }
 @container (max-width:340px) {
   .project-progress-content .extension-resource-row {
     grid-template-areas:'title title' 'status status' 'detail detail' 'conversation action';
   }
-  .project-progress-content .extension-resource-status { justify-self:start; }
+  .project-progress-content .extension-resource-status { justify-self:start; max-inline-size:100%; }
 }
 .project-review-policy:not([hidden]) { display:grid; gap:6px; }
 .project-picker { overflow-y:auto; min-height:80px; max-height:300px; border-block:1px solid var(--border-light); padding:6px 0; }
@@ -130,7 +132,7 @@
 .project-delete:hover { color:var(--error); }
 .project-form button:disabled { opacity:.5; cursor:wait; }
 .project-dialog :focus-visible, #projects :focus-visible { outline:2px solid var(--accent-dim); outline-offset:2px; }
-#projects :is(.project-toggle, .project-chat, .project-other-toggle, .project-more, .project-menu > button):focus-visible { outline-offset:-2px; }
+#projects :is(.project-toggle, .project-chat, .project-other-toggle, .project-more, .project-sidebar-progress, .project-menu > button):focus-visible { outline-offset:-2px; }
 
 .project-summary { display:grid; place-items:center; width:12px; height:12px; font-size:11px; font-weight:650; line-height:1; }
 .project-summary.attention, .project-chat-status.approval { color:var(--warning); }
@@ -168,12 +170,24 @@
 .project-details .project-directory { display:flex; align-items:center; gap:5px; padding:2px 6px 4px; color:var(--text-dim); }
 .project-directory svg { flex:none; }
 .project-directory-label { min-width:0; overflow:hidden; text-overflow:ellipsis; }
-.project-more {
+.project-more, .project-sidebar-progress {
   flex:none; width:var(--project-action-size); min-height:var(--project-action-size); display:grid; place-items:center;
   padding:0; color:var(--text-dim); background:transparent; border:0; border-radius:var(--radius-sm); cursor:pointer;
   transition:background var(--dur-fast), color var(--dur-fast);
 }
 .project-more:hover, .project-more[aria-expanded="true"], .project-menu button:hover { color:var(--text); background:var(--bg3); }
+.project-sidebar-progress {
+  --workflow-running:#41676e; --workflow-confirmation:#805917;
+  width:var(--project-workflow-size,var(--project-action-size)); min-height:var(--project-workflow-size,var(--project-action-size));
+  transition:background var(--dur-fast);
+}
+:root[data-theme="dark"] .project-sidebar-progress { --workflow-running:#99bfc4; --workflow-confirmation:#d7b16f; }
+.project-sidebar-progress[data-state="running"] { color:var(--workflow-running); }
+.project-sidebar-progress[data-state="confirmation"] { color:var(--workflow-confirmation); }
+.project-sidebar-progress:hover { background:var(--bg3); }
+@media (forced-colors:active) {
+  .project-sidebar-progress[data-state] { color:ButtonText; }
+}
 .project-pin-mark { display:inline-flex; flex:none; color:var(--text-dim); }
 .project-chat.current .project-pin-mark { color:inherit; }
 .project-pin-mark svg { width:11px; height:11px; }
@@ -212,6 +226,8 @@
 @container (max-width: 185px) {
   #projects { --project-action-size:24px; padding-inline:5px; }
   .project-toggle { gap:3px; padding-inline-start:4px; }
+  .project-heading.has-workflows { column-gap:1px; }
+  .project-heading.has-workflows > .project-toggle { column-gap:1px; padding-inline:3px 1px; }
   .project-details { margin-inline-start:9px; padding-inline-start:4px; }
 }
 /* At the minimum sidebar width, reclaim space from gaps and indentation
@@ -223,7 +239,8 @@
   .project-chat { gap:5px; padding-inline:5px; }
 }
 @media (pointer:coarse) {
-  #projects { --project-action-size:36px; }
+  #projects { --project-action-size:36px; --project-workflow-size:44px; }
+  .project-heading.has-workflows > .project-toggle { min-height:44px; }
   .project-toggle, .project-chat, .project-other-toggle { min-height:36px; }
 }
 @media (prefers-reduced-motion:reduce) {

@@ -3,6 +3,13 @@ const {webkit,chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright');
 const http=require('node:http'),fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');
 const root=path.join(__dirname,'public');
 const groups=[{id:'alpha',name:'寻找阿尔法',sessionIds:['leader','research','executor'],pinnedSessionIds:['leader'],activities:[{id:'workflow',sessionId:'leader',label:'证据核查 · 等待成员交付',state:'waiting'}]},{id:'paper',name:'Paper review',sessionIds:['reviewer']}];
+const placement={kind:'project-progress',projectId:'alpha'};
+const sources=[{sessionId:'leader',resourceId:'work-board',pluginId:'fixture-plugin',placement},
+ {sessionId:'research',resourceId:'progress-alpha-research',pluginId:'fixture-plugin'}];
+let enabledProgress=[], resourceCalls=[], reads=0;const browse=(label,list)=>({id:'browse',label,values:{list,page:'0'}}),results=new Map();
+const progressView=ended=>({refresh:false,actions:[ended?browse('返回当前（1）','current'):browse('已结束（2）','ended')],note:ended?'已结束 · 2 项':'当前计划 · 1 项',rows:ended?[
+ {title:'首轮未结算',status:'第 1 轮 · review 步骤已用尽 3 次尝试',detail:'第 1 轮 · 已结算 0/3 轮',actions:[]},
+ {title:'三轮未达标',status:'已结算 3/3 轮，已达轮次上限',actions:[]}]:[{title:'进行中的计划',detail:'自动接续：已暂停',status:'进行中',actions:[]}]});
 let catalog=[{instanceId:'research',title:'策略研究员',projectId:'alpha',isProcessing:true},{instanceId:'leader',title:'调度中枢',projectId:'alpha'},{instanceId:'executor',title:'执行队员',projectId:'alpha'},{instanceId:'reviewer',title:'文献整理',projectId:'paper'},{instanceId:'free',title:'随手记录',projectId:null}];
 const server=http.createServer((req,res)=>{
  const u=new URL(req.url,'http://local');
@@ -15,7 +22,13 @@ const server=http.createServer((req,res)=>{
    if(op==='project-tasks')return res.end(JSON.stringify(args.taskId ? {taskProfile:'inline-review',state:'completed',terminal:true,
      review:{summary:'评审结论：'+('LongWord'.repeat(60)),unresolved:['核对资料']}}
      : [{id:'review-1',sourceId:'leader',recipientId:'worker',taskProfile:'inline-review',state:'completed'}]));
-   res.end(JSON.stringify(op==='sessions'?catalog:op==='capabilities'?{projects:true,tasks:true}:op==='project-groups'?groups:{}));
+   if(op==='plugin-resource'){
+    resourceCalls.push(args);if(args.projectId!=='alpha'||!enabledProgress.some(e=>e.sessionId===args.session&&e.resourceId===args.resourceId)){res.writeHead(403);return res.end('{}');}
+    if(args.receipt)return res.end(JSON.stringify({view:results.get(args.receipt)}));
+    if(args.body){if(args.body.action!=='browse'){res.writeHead(400);return res.end('{}');}results.set(args.requestId,progressView(args.body.values.list==='ended'));return res.end(JSON.stringify({state:'done',result:{resourceReceipt:args.requestId}}));}
+    reads++;return res.end(JSON.stringify({view:progressView(false)}));
+   }
+   res.end(JSON.stringify(op==='sessions'?catalog:op==='capabilities'?{projects:true,tasks:true,pluginResources:true}:op==='plugin-entries'?[]:op==='project-groups'?groups.map(g=>g.id==='alpha'&&args.progress?{...g,progressSources:enabledProgress}:g):{}));
   })}
   res.writeHead(404);return res.end('{}');
  }
@@ -59,7 +72,9 @@ const server=http.createServer((req,res)=>{
   await page.screenshot({path:'/tmp/ashub-navigation-home.png'});
   for(const width of [320,390]) {
    await setViewportSize({width,height:844});
-   await page.locator('[data-group-id="alpha"] .nav-project-tasks').click();
+   await page.getByRole('button',{name:'协作任务',exact:true}).click();
+   assert.equal(await page.getByRole('button',{name:/只读评审/}).count(),0);
+   await page.getByRole('button',{name:'已结束的任务（1）'}).click();
    await page.getByRole('button',{name:/只读评审/}).click();
    const review=page.locator('.review-summary'); await review.waitFor();
    assert.match(await review.textContent(),/^评审结论：/);
@@ -67,6 +82,29 @@ const server=http.createServer((req,res)=>{
    assert(await page.locator('#modal').evaluate(e=>e.scrollWidth<=e.clientWidth+1),'review text must wrap within the dialog at '+width);
    await page.evaluate(()=>$('modal').close());
   }
+  const plans=page.getByRole('button',{name:'工作流',exact:true});
+  assert.equal(await plans.count(),0,'older desktops offer tasks, not invented plan progress');
+  enabledProgress=[{...sources[1],placement:null},{...sources[1],placement:{...placement,projectId:'paper'}},
+    {...sources[0],resourceId:'../invalid'},{...sources[0],sessionId:'reviewer'}];
+  await page.evaluate(()=>refreshSessions());assert.equal(await plans.count(),0,'invalid explicit placement cannot fall back to the legacy ID');
+  enabledProgress=[sources[0],{...sources[0],resourceId:'progress-alpha-leader',placement:undefined}];
+  await page.evaluate(()=>refreshSessions());await plans.click();
+  for(const id of ['work-board','progress-alpha-leader'])assert.equal(await page.getByRole('dialog').getByRole('button',{name:`调度中枢 · ${id}`,exact:true}).count(),1);
+  await page.locator('#modal-close').click();
+  enabledProgress=sources;
+  await page.evaluate(()=>refreshSessions());await plans.click();
+  await page.getByRole('dialog').getByRole('button',{name:'调度中枢'}).click();await page.getByText('进行中的计划',{exact:true}).waitFor();
+  await page.getByRole('button',{name:'已结束（2）'}).click();await page.getByText('第 1 轮 · review 步骤已用尽 3 次尝试').waitFor();
+  assert.equal(await page.getByText('已结算 3/3 轮，已达轮次上限').count(),1);
+  await setViewportSize({width:320,height:568});assert(await page.locator('#modal').evaluate(e=>e.scrollWidth<=e.clientWidth+1));
+  await page.evaluate(()=>refreshSessions());assert.equal(await page.getByText('首轮未结算').count(),1,'catalog polling must preserve selected history');
+  assert.equal(reads,1);assert(resourceCalls.every(a=>a.session==='leader'&&(!a.body||a.body.action==='browse')));
+  await page.getByRole('button',{name:'返回当前（1）'}).click();await page.getByText('进行中的计划',{exact:true}).waitFor();
+  const leader=catalog.find(s=>s.instanceId==='leader');leader.projectId='paper'; // Stale group still advertises the resource.
+  await page.evaluate(()=>refreshSessions());await page.getByText('共享范围已变更或设备离线，请返回项目重新打开。').waitFor();
+  leader.projectId='alpha';enabledProgress=[];await page.evaluate(()=>refreshSessions());
+  assert.equal(await page.getByText('进行中的计划',{exact:true}).count(),0);await page.locator('#modal-close').click();
+  await setViewportSize(initialViewport);
   // A scheduled catalog refresh between pointer-down and pointer-up must not eat a tap.
   const row=page.locator('[data-group-id="alpha"] [data-session-id="leader"]');
   const bounds=await row.boundingBox();await page.mouse.move(bounds.x+bounds.width/2,bounds.y+bounds.height/2);

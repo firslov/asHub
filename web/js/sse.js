@@ -718,9 +718,10 @@ export const handlers = {
   },
 
   "hub:branch-switched"() {
-    // During replay, this is the first synthetic frame and NOT a real
-    // branch switch.  Only reset when this fires in a live session.
-    if (!this.state.replaying) {
+    // An initial branch header is already covered by the replay reset.
+    // After the wire sentinel, a new branch must replace even a replay
+    // whose older DOM batches are still mounting.
+    if (!this.state.replaying || this._replayWireDone) {
       this.resetForBranchSwitch?.();
       // Contract A: rebuildReplay pushes the synthetic branch frames
       // directly to live SSE clients, terminated by a hub:replay-done
@@ -743,11 +744,18 @@ export const handlers = {
     }
   },
 
-  "hub:compaction-marker"(p) {
+  "hub:conversation-history"(p) {
+    this.receiveConversationHistory?.(p);
+  },
+
+  "hub:compaction-marker"(p, meta) {
     if (!this.streamEl) return;
-    const pill = globalThis.AsHubConversationPresentation.renderCompaction(p, lang.value);
+    const presentation = globalThis.AsHubConversationPresentation;
     const target = (this.state.replaying && this._replayFrag) || this.streamEl;
-    if (target) target.appendChild(pill);
+    if (!presentation.appendCompaction(this, target, p, lang.value, p?.compactedAt ?? presentation.activityTimestamp(meta)?.iso, node => append(this, node))) return;
+    if (!this.state.replaying && this === activeSession.peek()) {
+      document.dispatchEvent(new CustomEvent("ash:branch-switched"));
+    }
   },
 
   "agent:tool-started"(p) {
@@ -1235,12 +1243,10 @@ export const handlers = {
     }
   },
 
-  "ui:info"(p) {
+  "ui:info"(p, meta) {
     const presentation = globalThis.AsHubConversationPresentation;
     const root = (this.state.replaying && this._replayFrag) || this.streamEl;
-    if (presentation.mergeCompactionNotice(root, p?.message, lang.value)) return;
-    const stats = presentation.parseCompactionNotice(p?.message);
-    if (stats) { append(this, presentation.renderCompaction(stats, lang.value)); return; }
+    if (presentation.applyCompactionNotice(this, root, p?.message, lang.value, presentation.activityTimestamp(meta)?.iso, node => append(this, node))) return;
     const row = document.createElement("div");
     row.className = "ui-info";
     row.textContent = String(p?.message ?? "");
@@ -1253,7 +1259,11 @@ export const handlers = {
   // Hub sentinel: fired synchronously after the replay loop so the client
   // can exit batching mode deterministically, even when live events from
   // an active turn arrive immediately after replay.
-  "hub:replay-done"() {
+  "hub:replay-done"(p) {
+    // The processing-start can be outside a bounded reconnect window. The
+    // host snapshots actual activity at the boundary; don't invent a turn.
+    if (this._historyReplay && typeof p?.activity === 'boolean') setBusy(this, p.activity);
+    this._replayWireDone = true;
     if (this.state.replaying) this.exitReplayMode();
   },
 
@@ -1474,16 +1484,19 @@ export const handlers = {
   // for this event to avoid the 12ms debounce (since _ensureBridge may take
   // 200ms+ before real replay frames arrive).
   "hub:replay-starting"() {
-    this.resetForBranchSwitch?.();
-    this.enterReplayMode?.();
-    if (this.replayFlushTimer) clearTimeout(this.replayFlushTimer);
-    this.replayFlushTimer = setTimeout(() => this.exitReplayMode(), 500);
+    if (this.beginReconnectReplay) this.beginReconnectReplay();
+    else {
+      this.resetForBranchSwitch?.();
+      this.enterReplayMode?.();
+      if (this.replayFlushTimer) clearTimeout(this.replayFlushTimer);
+      this.replayFlushTimer = setTimeout(() => this.exitReplayMode(), 500);
+    }
   },
 };
 
 // Heavy work deferred until replay batch completes — invoked by
 // SessionView.exitReplayMode().
-export const onReplayDone = (session) => {
+export const onReplayDone = (session, { preserveScroll = false } = {}) => {
   if (!session?.streamEl) return;
   sweepOrphanThinking(session);
   // Diff previews rendered during replay lived in a DocumentFragment with
@@ -1497,7 +1510,7 @@ export const onReplayDone = (session) => {
     highlightWithin(session.streamEl, { async: true });
     renderMathIn(session.streamEl, { async: true });
   }
-  forceScrollBottom(session);
+  if (!preserveScroll) forceScrollBottom(session);
   refreshGitBranch(session);
   refreshModelChip(session);
   refreshCwdChip(session);

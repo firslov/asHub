@@ -38,3 +38,10 @@ dialog.artifact-preview[open]{display:flex;flex-direction:column}
 .artifact-preview-markdown :is(h1,h2,h3,h4){line-height:1.4;font-weight:600;margin:1.25em 0 .5em}
 .artifact-preview-markdown :is(h1,h2,h3,h4):first-child{margin-top:0}
 .artifact-preview-markdown h1{font-size:1.6em}.artifact-preview-markdown h2{font-size:1.35em}.artifact-preview-markdown h3{font-size:1.15em}
+.artifact-preview-hint{margin-inline-end:auto;color:var(--muted,var(--text-muted));font-size:12px}
+.artifact-preview [hidden]{display:none!important}
+.artifact-preview-html :is(figure,blockquote){margin:1em 0}
+.artifact-preview-html img{display:block;max-width:100%;height:auto}
+.artifact-preview-html figcaption,.artifact-preview-html caption{color:var(--muted,var(--text-muted));font-size:.88em;text-align:start}
+.artifact-preview-html th{text-align:start}.artifact-preview-html summary{cursor:pointer}
+.artifact-preview-html blockquote{border-inline-start:2px solid var(--line,var(--border));padding-inline-start:1em}

@@ -1,8 +1,9 @@
 # Context compaction
 
 asHub owns the compaction policy through the kernel's existing
-`conversation:compact` advisor. The kernel still decides when to compact and
-when a turn ends. This change does not add goals, automatic continuation,
+`conversation:request-budget` hook and `conversation:compact` advisor.
+The kernel applies the budget before sending native Ash requests and still
+owns turn execution and termination. This change does not add goals, automatic continuation,
 background wakeups, cross-conversation memory or permission changes.
 
 ## Context retained
@@ -17,8 +18,13 @@ background wakeups, cross-conversation memory or permission changes.
 - Structured working notes separate goal, open work, next steps and blockers
   from historical findings, decisions and failed attempts. They remain fallible
   notes, not completion evidence or authorization.
-- Recent complete tool interactions stay verbatim. A cut cannot separate a
-  parallel tool batch from its results, even with an interleaved user message.
+- Recent complete tool interactions stay intact in the live context and journal.
+  A cut cannot separate a parallel tool batch from its results, even with an
+  interleaved user message. For model requests with the native history reader
+  visible, a large plaintext file/search/shell result gets the same head/tail
+  preview and content reference on every request. The original saved text can
+  be read in bounded pages, including before turn-end capture. Images, structured
+  receipts and other tools keep their existing behavior.
 - Original messages and attachments remain in the append-only session tree.
   `conversation_history` can browse/search the active branch, expand source text
   and tool arguments, and recall a selected persisted inline image on a vision
@@ -26,12 +32,28 @@ background wakeups, cross-conversation memory or permission changes.
 
 ## Planning and generation
 
-Budget estimation matches agent-sh 0.16.1: metadata is excluded and images count
-as estimated image tokens rather than Base64 text. The planner includes prompt
-overhead, protected user text, notes and the recent tail. Existing kernel trigger
-thresholds are unchanged. It looks for a useful reduction (at least 5% and 128
-estimated tokens), with a bounded recent-tail preference; preserving user input
-can prevent reaching the requested target.
+Native Ash budgets use the assembled input: system prompt, dynamic context,
+model messages and visible tool schemas. Message metadata is excluded and images
+count as estimated image tokens rather than Base64 text. For the managed Codex
+transport, the native encrypted reasoning field is counted separately in bytes,
+not as plain prompt text; it stays intact on the wire. This does not assume its
+underlying reasoning costs zero tokens. Recent provider-reported usage for the
+same model and endpoint can raise the estimate (bounded to 2×), and the provider's
+actual overflow response remains authoritative. Request-byte diagnostics stay
+separate from estimated and reported token counts.
+The outbound completion ceiling is the smallest of the model cap, the remaining
+turn allowance, and one quarter of the context window. Automatic compaction is
+triggered above 85% of the resulting prompt allowance by default, targeting 60%;
+explicit thresholds and the automatic enable/disable setting are respected.
+Manual compaction uses the same budget, with an optional explicit target capped
+at the prompt allowance. A pre-stream overflow may trigger one emergency retry
+per turn, only if the rebuilt request fits the estimated prompt allowance and
+frees at least 5% and 128 estimated tokens. It is not retried again if that
+request fails. Unmanaged kernel clients keep their existing policy.
+
+The planner includes fixed request overhead, protected user text, notes and a
+recent tail. Preserving user input and complete tool exchanges can prevent
+reaching the requested target.
 
 Only an eligible compaction makes a tool-free summary request on the current
 model and provider. It uses low reasoning effort when the model's known profile
@@ -41,9 +63,14 @@ available. Summary text is not emitted as an assistant reply.
 
 The input is incremental: previous validated notes plus a bounded recent window
 of newly evicted records. Earlier omitted records remain recoverable. Input is
-limited to 32,000 estimated tokens and the active model's available window; output
-is limited to 8,192 tokens, 24,000 returned characters and a 90-second deadline.
-The validated notes allow at most 24 items and 8,000 text characters. Cancellation
+limited to 32,000 estimated tokens and the remaining window after the summary
+output cap and a small safety margin. Summary output is capped separately at
+8,192 tokens, the active model's output cap, and one quarter of its window. The
+stream also has a 24,000-character cap and a 90-second deadline.
+The prompt and validator share limits: 1–24 items total, at most 12 per array,
+1–6 supplied source IDs per item, at most 900 UTF-16 code units per item's text
+before trimming and 8,000 across all item texts after trimming. Individual
+arrays may be empty. Cancellation
 and bridge closure abort the request. Existing transport retries remain bounded
 by this deadline; no new agent retry/continuation loop is introduced.
 
@@ -71,12 +98,21 @@ Rewind/fork use their own branch checkpoint. When context deletion rewrites a
 branch while retaining its synthetic summary, an internal source marker preserves
 access to that summary's evicted evidence only, not the deleted recent tail.
 Removing the summary removes that source access. Desktop and remote use the same
-backend checkpoint and existing replay/compaction-marker protocol.
+backend checkpoint and existing replay/compaction-marker protocol. Duplicate
+checkpoint IDs display once. Checkpoints in the same turn without intervening
+visible prose share one expandable card, with individual timestamps and stats.
+The recent replay can restore up to eight small markers from an omitted tool-only
+gap, without crossing another turn, prose, or branch boundary. This does not
+change the model projection or add markers to older text-only pages.
 
 `$AGENT_SH_HOME/logs/compaction.jsonl` (normally `~/.agent-sh/logs/compaction.jsonl`)
 records outcome, reason code, mode, leaf/revision, token estimates and elapsed
-time. It rotates at 2 MiB and never contains prompts, summaries, exception text,
-URLs or credentials. Input token counts here are estimates, not billing usage.
+time. `summary-invalid` also reports an allowlisted `summaryValidation` category
+(e.g. `invalid-json`, `unknown-source` or `token-limit` for a provider-reported
+truncation); it does not include the rejected content or source IDs from the
+response. The log rotates at 2 MiB and
+never contains prompts, summaries, exception text, URLs or credentials. Input
+token counts here are estimates, not billing usage.
 
 ## Limits
 

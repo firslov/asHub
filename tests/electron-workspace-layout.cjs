@@ -93,7 +93,7 @@ app.whenReady().then(async () => {
     // Install the current project extension, including its application entry.
     const projectRoot = path.join(root, 'examples/extensions/project-management');
     const projectZip = process.env.ASHUB_PROJECT_TEST_ZIP ? fs.readFileSync(process.env.ASHUB_PROJECT_TEST_ZIP) :
-      zip(Object.fromEntries(['package.json','ashub-plugin.json','index.mjs','work.mjs','continuation.mjs','README.md'].map(f=>[f,fs.readFileSync(path.join(projectRoot,f),'utf8')])));
+      zip(require('./project-package-fixture.cjs').projectPackageFiles(projectRoot));
     const projectPreview = await request('/api/plugins/install?action=preview','POST',projectZip);
     assert(projectPreview.canInstall);
     const projectJob = await request('/api/plugins/install?action=confirm','POST',{token:projectPreview.token});

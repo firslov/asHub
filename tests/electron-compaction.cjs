@@ -21,10 +21,24 @@ app.whenReady().then(async()=>{try{
  send('ui:info',{message:'(compacted: ~34,168 → ~19,570 tokens)'});
  await wait('document.querySelector(".cm-metrics")?.textContent.includes("19.6k")');
  assert.equal(await js('document.querySelectorAll(".compaction-marker").length'),1);
- assert(await js('document.querySelector(".compaction-marker").open'));
+ const second={evictedCount:29,checkpointId:'second',compactedAt:Date.UTC(2026,11,2,10,17),beforeTokens:34168,afterTokens:19570,mode:'fallback',elapsedMs:400};
+ send('agent:tool-started',{name:'fixture',toolCallId:'1'});
+ send('agent:tool-completed',{name:'fixture',toolCallId:'1'});
+ send('hub:compaction-marker',second);
+ send('hub:compaction-marker',{...second,evictedCount:99});
+ await wait('document.querySelector(".cm-title")?.textContent==="本轮已整理 2 次"');
+ assert(await js('document.querySelector(".compaction-marker").open && document.activeElement===document.querySelector(".cm-summary")'));
  assert(!await js('document.querySelector(".compaction-marker").textContent.includes("PRIVATE RAW")'));
+ assert.equal(await js('document.querySelectorAll(".cm-details dl").length'),2);
+ send('agent:response-chunk',{blocks:[{type:'text',text:'可见正文'}]});
+ send('agent:response-done',{});
+ // The actual publisher flushes pending response segments before a checkpoint.
+ send('agent:tool-started',{name:'fixture',toolCallId:'flush'});
+ send('agent:tool-completed',{name:'fixture',toolCallId:'flush'});
+ send('hub:compaction-marker',{...second,checkpointId:'third'});
+ await wait('document.querySelectorAll(".compaction-marker").length===2');
  send('ui:info',{message:'(nothing to compact)'});await wait('[...document.querySelectorAll(".ui-info")].some(n=>n.textContent.includes("nothing to compact"))');
- send('ui:info',{message:'(compacted: ~50,000 → ~10,000 tokens)'});await wait('document.querySelectorAll(".compaction-marker").length===2');
+ send('ui:info',{message:'(compacted: ~50,000 → ~10,000 tokens)'});await wait('document.querySelectorAll(".compaction-marker").length===3');
  await wait('getComputedStyle(document.getElementById("page-loader")).visibility==="hidden"&&Number(getComputedStyle(document.querySelector(".terminal-wrap")).opacity)>.99');
  for(const theme of ['light','dark'])for(const width of [1280,390,320]){
   win.setContentSize(width,800);await wait('innerWidth==='+width);
@@ -36,8 +50,26 @@ app.whenReady().then(async()=>{try{
   if(process.env.ASHUB_UI_SCREENSHOTS){fs.mkdirSync(process.env.ASHUB_UI_SCREENSHOTS,{recursive:true});await new Promise(r=>setTimeout(r,250));fs.writeFileSync(path.join(process.env.ASHUB_UI_SCREENSHOTS,`compaction-${theme}-${width}.png`),(await win.webContents.capturePage()).toPNG());}
  }
  await win.loadURL(base);await js(`(async()=>{(await import('/js/session-manager.js')).openTab(${JSON.stringify(instanceId)})})()`);
- await wait('document.querySelectorAll(".compaction-marker").length>=1');
- assert.equal(await js('document.querySelector(".cm-metrics").textContent'),'21 条记录 · ~34.2k → ~19.6k');
+ await wait('document.querySelectorAll(".compaction-marker").length===3');
+ assert.equal(await js('document.querySelector(".cm-metrics").textContent'),'累计覆盖 29 条记录 · ~34.2k → ~19.6k');
+ // Rebuild a branch after the old wire sentinel but before its remaining DOM batches.
+ await js(`(async()=>{
+   const s=(await import('/js/session-manager.js')).activeSession.value;
+   const emit=(name,payload={})=>s.receiveFrame({meta:{name},payload});
+   s.beginReconnectReplay();
+   const checkpoint={checkpointId:'shared',evictedCount:42};
+   emit('hub:compaction-marker',checkpoint);
+   for(let i=0;i<28;i++) emit('agent:query',{query:'旧分支正文 '+i});
+   emit('hub:replay-done',{activity:false});
+   if(!s.state.replaying) throw Error('Fixture did not leave an older DOM batch pending');
+   emit('hub:branch-switched');
+   emit('hub:compaction-marker',checkpoint);
+   emit('agent:query',{query:'新分支正文'});
+   emit('hub:replay-done',{activity:false});
+ })()`);
+ await wait('document.querySelector(".stream")?.textContent.includes("新分支正文") || [...document.querySelectorAll(".q-text")].some(n=>n.textContent==="新分支正文")');
+ assert.equal(await js('document.querySelectorAll(".compaction-marker").length'), 1);
+ assert.equal(await js('[...document.querySelectorAll(".q-text")].some(n=>n.textContent.startsWith("旧分支正文"))'), false);
  console.log('PASS compaction UI: real HTTP/SSE, receipt merge, unrelated info, replay, details and 320/390/1280 themes');
  win.destroy();await hub.shutdown();clearTimeout(timer);app.exit(0);
 }catch(error){console.error(error);win?.destroy();try{await hub?.shutdown();}catch{}clearTimeout(timer);app.exit(1);}});

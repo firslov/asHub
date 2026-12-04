@@ -30,6 +30,8 @@ function plan(root, argv) {
     { name: `Released desktop ${baseVersion} integration`, args: ['remote/hub-test.cjs'], env: { ASHUB_TEST_ROOT: baseline } },
   ];
   if (values.ui) {
+    steps.push({ name: 'Chromium and WebKit: conversation history paging', args: ['remote/render-conversation-history.cjs'] });
+    steps.push({ name: 'Chromium and WebKit: project progress lifecycle', args: ['remote/render-project-lifecycle.cjs'] });
     steps.push({ name: 'Desktop and remote queue interactions', electron: true, args: ['tests/electron-queue-actions.cjs', '--require-remote'] });
     for (const file of ['render-detail-test.cjs', 'render-layout-test.cjs', 'render-scroll-test.cjs', 'render-sidebar-test.cjs']) {
       steps.push({ name: `Chromium: ${file}`, electron: true, args: [`remote/${file}`] });

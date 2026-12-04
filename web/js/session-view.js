@@ -7,8 +7,9 @@ import { registerSession, unregisterSession, subscribeSession, unsubscribeSessio
 import { compactReasoning } from "./stream/compact.js";
 import { forceScrollBottom } from "./stream/scroll.js";
 import { hideUsage } from "./stream/renderers.js";
-import { discardPendingThinking } from "./stream/thinking.js";
+import { discardPendingThinking, resumeLiveThinking } from "./stream/thinking.js";
 import { createLiveOutputState } from "./stream/live-output.js";
+import { ConversationHistory, captureTranscriptAnchor, restoreTranscriptAnchor } from "./conversation-history.js";
 
 import { STATE_DEFAULTS } from "./state.js";
 import { t, lang, scanI18n } from "./i18n.js";
@@ -189,7 +190,10 @@ class SessionView extends HTMLElement {
     if (this.hidden || !el?.clientHeight) return;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
     // Preserve an actual bottom anchor across hidden layout changes, even without new output.
-    if (beforeHide) this.scroll.pendingBottom = distance <= 1;
+    if (beforeHide) {
+      this.scroll.pendingBottom = distance <= 1;
+      this._historyHiddenAnchor = this.conversationHistory && captureTranscriptAnchor(this);
+    }
     const stick = distance <= SCROLL_SLOP;
     this.scroll.stickToBottom = stick;
     if (this.pillEl && stick) this.pillEl.hidden = true;
@@ -199,6 +203,8 @@ class SessionView extends HTMLElement {
     if (!this.id) return;
     if (this.replayFlushTimer) { clearTimeout(this.replayFlushTimer); this.replayFlushTimer = null; }
     this.controller?.abort();
+    this.clearConversationHistory();
+    globalThis.AsHubConversationPresentation.resetCompactions(this);
     this._todoBlock = null; // let any pending sticky watcher exit
     this.innerHTML = "";
     this.initStreamShell();
@@ -206,8 +212,58 @@ class SessionView extends HTMLElement {
     resyncSession(this.id);
   }
 
-  resetForBranchSwitch() {
+  clearConversationHistory() {
+    this.conversationHistory?.dispose();
+    this.conversationHistory = null;
+    this._historyReplayAnchor = this._historyHiddenAnchor = null;
+    this._historyChangedWhileHidden = false;
+    this._awaitingHistoryMetadata = false;
+    this._historyReplay = false;
+  }
+
+  beginReconnectReplay() {
+    if (!this._awaitingHistoryMetadata && this.conversationHistory) {
+      this._historyReplayAnchor = this._historyHiddenAnchor ?? captureTranscriptAnchor(this);
+    }
+    this.conversationHistory?.pause();
+    this._awaitingHistoryMetadata = true;
+    this.resetForBranchSwitch({ preserveHistory: true });
+    this.enterReplayMode();
+  }
+
+  receiveConversationHistory(payload) {
+    if (!payload || !this.streamEl) return;
+    const previous = this.conversationHistory;
+    const boundary = typeof payload.boundary === 'string' ? payload.boundary : null;
+    const sameBoundary = this._awaitingHistoryMetadata && previous && boundary && previous.boundary === boundary;
+    if (!this.state.replaying) {
+      if (!this._awaitingHistoryMetadata) this.resetForBranchSwitch();
+      this.enterReplayMode();
+    }
+    if (!sameBoundary) this.clearConversationHistory();
+    this._awaitingHistoryMetadata = false;
+    if (!sameBoundary) {
+      this.conversationHistory = new ConversationHistory(this, payload);
+      if (Array.isArray(payload.context)) this.conversationHistory.addMessages(payload.context);
+    } else previous.resume(payload);
+    if (payload.context?.length) this.hasHistory = true;
+    this._historyReplay = true;
+    const root = this.conversationHistory.root;
+    this.streamEl.insertBefore(root, this.loadingEl);
+  }
+
+  restoreHistoryOnReveal() {
+    if (this.state.replaying || this._awaitingHistoryMetadata || this.hidden) return;
+    const anchor = this._historyReplayAnchor ?? (this._historyChangedWhileHidden && this._historyHiddenAnchor);
+    if (anchor && restoreTranscriptAnchor(this, anchor)) this.scroll.pendingBottom = false;
+    this._historyReplayAnchor = this._historyHiddenAnchor = null;
+    this._historyChangedWhileHidden = false;
+  }
+
+  resetForBranchSwitch({ preserveHistory = false } = {}) {
+    if (!preserveHistory) this.clearConversationHistory();
     resetActivity(this);
+    globalThis.AsHubConversationPresentation.resetCompactions(this);
     discardPendingThinking(this);
     const wasReplaying = this.state.replaying;
     if (this.streamEl) {
@@ -256,6 +312,7 @@ class SessionView extends HTMLElement {
   }
 
   disconnectedCallback() {
+    this.clearConversationHistory();
     this.entryCopyDispose?.();
     disposeActivity(this);
     discardPendingThinking(this);
@@ -282,6 +339,7 @@ class SessionView extends HTMLElement {
       this._replayFrameCount++;
     }
     beginActivityFrame(this, frame?.meta);
+    globalThis.AsHubConversationPresentation.observeCompaction(this, frame?.meta?.name, frame?.payload);
     const fn = handlers[frame?.meta?.name];
     if (fn) {
       try { fn.call(this, frame.payload, frame.meta); }
@@ -296,6 +354,7 @@ class SessionView extends HTMLElement {
   }
 
   enterReplayMode() {
+    this._replayWireDone = false;
     this.state.replaying = true;
     // Invalidate any in-flight chunked insert from a previous replay so its
     // remaining batches don't append stale nodes into the fresh stream.
@@ -317,7 +376,7 @@ class SessionView extends HTMLElement {
   scheduleReplayFlush() {
     if (!this.state.replaying) return;
     if (this.replayFlushTimer) clearTimeout(this.replayFlushTimer);
-    this.replayFlushTimer = setTimeout(() => this.exitReplayMode(), REPLAY_FLUSH_DELAY);
+    this.replayFlushTimer = setTimeout(() => this.exitReplayMode(), this._historyReplay ? 500 : REPLAY_FLUSH_DELAY);
   }
 
   exitReplayMode() {
@@ -392,9 +451,14 @@ class SessionView extends HTMLElement {
     // Hide loading skeleton now that content is rendered.
     if (this.loadingEl) this.loadingEl.hidden = true;
     hidePageLoader();
-    onReplayDone(this);
+    resumeLiveThinking(this);
+    this._historyReplay = false;
+    const preserveScroll = !!this._historyReplayAnchor && this._historyReplayAnchor.distance > 1;
+    if (!preserveScroll && !this._awaitingHistoryMetadata) this._historyReplayAnchor = null;
+    onReplayDone(this, { preserveScroll });
+    this.restoreHistoryOnReveal();
     // If replay produced no content, restore the empty state.
-    if (this.emptyStateEl?.hidden && !this.streamEl?.querySelector('.turn-sep, .agent-box, .tool-row, .thinking-block, .shell-block, .todo-block, .subagent-block, .permission-card, .err-card, .agent-reply, .compaction-marker')) {
+    if (this.emptyStateEl?.hidden && !this.streamEl?.querySelector('.conversation-history:not([hidden]), .turn-sep, .agent-box, .tool-row, .thinking-block, .shell-block, .todo-block, .subagent-block, .permission-card, .err-card, .agent-reply, .compaction-marker')) {
       this.emptyStateEl.hidden = false;
     }
   }

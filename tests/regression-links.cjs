@@ -4,16 +4,16 @@ const { env } = require('./harness.cjs');
 const tick = () => new Promise(r => setImmediate(r));
 
 function setup(response = {ok:true,headers:{get:()=> 'attachment; filename="download"'}}, preview) {
-  let click;
+  const listeners={};
   const saved=[], requests=[], notices=[], external=[];
   const origin='http://127.0.0.1:7878';
   const anchor=(href,sid)=>({
     href, getAttribute:key=>key==='href'?href:null,
     closest:selector=>selector==='a'?null:sid?{getAttribute:()=>sid}:null,
   });
-  const document={addEventListener:(name,fn)=>{if(name==='click')click=fn;},body:{append(){}},createElement:()=>{
+  const document={addEventListener:(name,fn)=>{listeners[name]=fn;},body:{append(){}},createElement:()=>{
     const a={closest:selector=>selector==='a'?a:null,remove(){},click(){
-      let prevented=false; click({target:a,preventDefault(){prevented=true;}});
+      let prevented=false; listeners.click({target:a,preventDefault(){prevented=true;}});
       assert.equal(prevented,false,'generated download recursively intercepted');
       saved.push({href:a.href,download:a.download,target:a.target});
     }};return a;
@@ -23,9 +23,10 @@ function setup(response = {ok:true,headers:{get:()=> 'attachment; filename="down
     fetch:async(url,opts)=>{requests.push({url,opts});return typeof response==='function'?response():response;},
   }});
   const mod=e.load('web/js/links.js');
-  return {mod,saved,requests,notices,external,origin,click(href,sid,prevented=false){
+  return {mod,saved,requests,notices,external,origin,click(href,sid,prevented=false,button=0){
     const a=anchor(href,sid);a.closest=selector=>selector==='a'?a:sid?{getAttribute:()=>sid}:null;
-    const event={target:a,defaultPrevented:prevented,preventDefault(){this.defaultPrevented=true;}};click(event);return event;
+    const type=button===0?'click':'auxclick';
+    const event={type,button,target:a,defaultPrevented:prevented,preventDefault(){this.defaultPrevented=true;}};listeners[type]?.(event);return event;
   }};
 }
 
@@ -41,6 +42,24 @@ test('existing Chinese artifact links and relative links resolve to their owning
   s.click('output/review%20%23%25.md','bbbbbb');await tick();
   assert.equal(new URL(s.saved[1].href).pathname,'/bbbbbb/artifacts');
   assert.equal(new URL(s.saved[1].href).searchParams.get('path'),'output/review #%.md');
+});
+
+test('index.html in a conversation opens its workspace attachment, not the app home',async()=>{
+ const previews=[];const s=setup(undefined,{open:options=>previews.push(options)});
+ for (const name of ['index.html','./index.html','report.HTM']) assert.equal(s.click(name,'bbbbbb').defaultPrevented,true);
+ assert.deepEqual(previews.map(p=>[new URL(p.url).pathname,new URL(p.url).searchParams.get('path')]),
+   [['/bbbbbb/artifacts','index.html'],['/bbbbbb/artifacts','./index.html'],['/bbbbbb/artifacts','report.HTM']]);
+ for (const name of ['/bbbbbb/','/bbbbbb/index.html','../aaaaaa/index.html']) assert.equal(s.click(name,'bbbbbb').defaultPrevented,false);
+ assert.equal(s.click('index.html').defaultPrevented,false);
+});
+
+test('middle-click keeps a message attachment bound to its owner, not the application URL',()=>{
+ const previews=[];const s=setup(undefined,{open:options=>previews.push(options)});
+ assert.equal(s.click('index.html','bbbbbb',false,1).defaultPrevented,true);
+ assert.equal(previews.length,1);assert.equal(new URL(previews[0].url).pathname,'/bbbbbb/artifacts');assert.equal(previews[0].name,'index.html');
+ for(const [href,sid,button] of [['index.html','bbbbbb',2],['https://example.com', 'bbbbbb',1],['/aaaaaa/index.html','bbbbbb',1],['index.html',null,1]])
+   assert.equal(s.click(href,sid,false,button).defaultPrevented,false);
+ assert.equal(previews.length,1);assert.equal(s.external.length,0);
 });
 
 test('missing, denied, offline and login-redirected files keep the conversation and show an error',async()=>{

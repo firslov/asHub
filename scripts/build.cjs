@@ -39,7 +39,7 @@ if (!noEmit) {
   // Remove stale outputs, including modules moved out of the core since the last build.
   fs.rmSync(parsed.options.outDir, { recursive: true, force: true });
   check(program.emit().diagnostics);
-  for (const asset of ['workflows/debug-workflow.py', 'workflows/python-workflow.py']) {
+  for (const asset of ['workflows/debug-workflow.py', 'workflows/python-workflow.py', 'workflows/metric-citations.py', 'workflows/evidence-check.py']) {
     const destination = path.join(parsed.options.outDir, asset);
     fs.mkdirSync(path.dirname(destination), { recursive: true });
     fs.copyFileSync(path.join(projectRoot, 'src', asset), destination);

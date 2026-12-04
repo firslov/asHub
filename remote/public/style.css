@@ -318,6 +318,47 @@ dialog.model-dialog { width: min(480px,calc(100vw - 24px)); height: min(650px,ca
 }
 
 .history-window { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: .3rem .8rem; padding: .7rem; color: var(--muted); font-size: .78rem; }
+/* Prepending prose restores an explicit reading anchor, not two competing anchors. */
+#messages:has(> .conversation-history) { overflow-anchor: none; }
+.conversation-history { min-inline-size: 0; }
+.conversation-history-control { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 .75rem; }
+.conversation-history-action, .conversation-history-refresh { min-block-size: 44px; text-align: start; }
+.conversation-history-status, .conversation-history-note, .conversation-history-time { color: var(--muted); font-size: .8rem; }
+.conversation-history-status { margin: 0; }
+.conversation-history-status:empty, .conversation-history-pinned:empty { display: none; }
+.conversation-history-detail { align-items: center; gap: 0 .6rem; margin-block-start: .1rem; }
+.conversation-history-detail[hidden], .conversation-history-expand[hidden] { display: none; }
+.conversation-history-expand:not([hidden]) {
+  display: inline-flex; align-items: center; gap: .45em;
+  min-block-size: 44px; padding: 0 .25rem 0 0; border-radius: 4px;
+  font-weight: 500; text-align: start;
+}
+.conversation-history-expand::after {
+  content: ''; inline-size: .42em; block-size: .42em; flex: none;
+  border: solid currentColor; border-width: 0 1.4px 1.4px 0;
+  transform: translateY(-.13em) rotate(45deg);
+}
+.conversation-history-action[aria-disabled="true"] { opacity: .45; cursor: default; }
+.conversation-history-expand:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+@media (hover: hover) { .conversation-history-expand:not([aria-disabled="true"]):hover { color: var(--accent); } }
+.conversation-history .conversation-history-message { margin-block: 1rem 1.4rem; min-inline-size: 0; }
+.conversation-history-time { display: block; margin-block-start: .35rem; font-variant-numeric: tabular-nums; }
+.conversation-history-text.message { margin: 0; }
+.conversation-history-text:not(.thinking-formatted) { white-space: pre-wrap; }
+.conversation-history-text :is(pre, table, img) { max-inline-size: 100%; }
+.conversation-history-text img, .conversation-history-image { max-inline-size: 100%; height: auto; }
+.conversation-history-image { display: block; max-block-size: 360px; object-fit: contain; border-radius: 10px; }
+.conversation-history > .conversation-history-control { justify-content: center; }
+.history-activity { margin-block: .15rem .6rem; min-inline-size: 0; color: var(--muted); font-size: .8rem; }
+.history-activity-title { cursor: pointer; padding-block: .4rem; -webkit-tap-highlight-color: transparent; }
+.history-activity-item { margin-block: .4rem; padding: .3rem .65rem; border-inline-start: 1px solid currentColor; }
+.history-activity-name { font-weight: 600; }
+.history-activity-field { margin-block: .25rem; }
+.history-activity-field pre { margin: .15rem 0; max-block-size: 16rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.history-activity-more:not([hidden]) { display: inline-block; min-block-size: 44px; color: var(--accent); cursor: pointer; font-size: inherit; }
+.history-activity-status { margin-inline-start: .45rem; }
+.history-activity :is(summary, button):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (pointer: coarse) { .history-activity-title { box-sizing: border-box; min-block-size: 44px; } }
 .message, .detail, .plan { overflow-wrap: anywhere; }
 
 /* Installed app: retain scrolling while disabling pinch/double-tap zoom. */
@@ -571,9 +612,12 @@ html[data-pwa=true] input,html[data-pwa=true] textarea,html[data-pwa=true] selec
 .session-delete-button{color:var(--error)}
 #session-actions{flex:none}
 
+.nav-group-head{display:flex;align-items:center;gap:2px;min-width:0}.nav-group-head .nav-group-toggle{flex:1;width:auto;min-width:0}.nav-workflow-signal{flex:0 0 44px;height:44px;display:grid;place-items:center;padding:0;border:0;border-radius:9px;background:transparent;color:var(--workflow-info,#466369)}.nav-workflow-signal[data-state=confirmation]{color:var(--workflow-warn,#775c2d)}html[data-theme=dark]{--workflow-info:#94b0b2;--workflow-warn:#c7b585}.nav-workflow-signal:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}@media(hover:hover){.nav-workflow-signal:hover{background:var(--soft)}}
+.nav-workflow-readonly{font-size:12px;line-height:1.5;color:var(--muted);margin:0 0 8px}
 .nav-work-status{display:block;padding:0 12px 8px 34px;color:var(--muted);font-size:11px;line-height:1.5;overflow-wrap:anywhere}
 /* Leave room for the heading's keyboard outline above the first status line. */
 .nav-group-toggle+.nav-work-status{margin-block-start:8px}
+.task-list-tools{display:flex;align-items:center;flex-wrap:wrap;gap:8px}.task-list-tools button{min-height:44px}
 
 /* Scoped extension conversations and shared declarative memory views. */
 .plugin-entries{margin:4px 0 10px;display:grid;gap:4px}.plugin-entries[hidden]{display:none}
@@ -646,6 +690,7 @@ html[data-pwa=true] input,html[data-pwa=true] textarea,html[data-pwa=true] selec
 .compaction-marker .cm-metrics{font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .compaction-marker .cm-details{padding:10px 0 4px;overflow-wrap:anywhere}
 .compaction-marker dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 18px;margin:0}
+.compaction-marker dl+dl{margin-top:10px;padding-top:10px;border-top:1px solid var(--border,var(--line))}
 .compaction-marker dt{opacity:.75}
 .compaction-marker dd{margin:0;font-variant-numeric:tabular-nums}
 .compaction-marker .cm-details p{margin:12px 0 0;font-size:11px;opacity:.75}

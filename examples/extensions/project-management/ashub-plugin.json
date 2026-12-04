@@ -30,7 +30,7 @@
     "panels": [
       {
         "id": "continuation",
-        "title": "协作进度",
+        "title": "工作流",
         "icon": "panel",
         "components": [
           {

@@ -1,0 +1,29 @@
+{
+  "cited": [
+    { "id": "installer", "status": "linked", "check": "install" },
+    { "id": "old-result", "status": "blocked", "reason": "ineligible_reference" },
+    { "id": "wrong-channel", "status": "blocked", "reason": "ineligible_reference" },
+    { "id": "wrong-arch", "status": "blocked", "reason": "ineligible_reference" }
+  ],
+  "preview": [
+    { "id": "no-external-app", "status": "candidate", "check": "reader" },
+    { "id": "windows", "status": "blocked", "reason": "no_eligible_evidence" }
+  ],
+  "remote": [
+    { "id": "reconnect", "status": "candidate", "check": "protocol" },
+    { "id": "older-desktop", "status": "review", "reason": "no_match" }
+  ],
+  "mirror": [
+    { "id": "download-identical", "status": "candidate", "check": "mirror-sha" },
+    { "id": "update-notice", "status": "review", "reason": "no_match" }
+  ],
+  "archive": [
+    { "id": "draft-restored", "status": "candidate", "check": "composer" },
+    { "id": "disk-loss", "status": "review", "reason": "no_match" },
+    { "id": "deleted-is-final", "status": "candidate", "check": "tombstone" }
+  ],
+  "no-evidence": [
+    { "id": "build", "status": "blocked", "reason": "no_eligible_evidence" },
+    { "id": "mirror", "status": "blocked", "reason": "no_eligible_evidence" }
+  ]
+}

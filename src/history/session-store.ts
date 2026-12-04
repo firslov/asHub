@@ -3,6 +3,8 @@ import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
 import { summarizeMessage } from "./summarize.js";
+import { ConversationTranscript, type TranscriptIndex } from "./conversation-transcript.js";
+export type { TranscriptIndex, TranscriptEntry } from "./conversation-transcript.js";
 import { projectToolCalls } from "./tool-call-projection.js";
 import { messageEntries, renderMemory, validateCheckpointMemory, fallbackMemory, type ContextCheckpoint } from "./context-memory.js";
 
@@ -133,6 +135,13 @@ export class SessionStore {
   private leafPath: string;
   private metaPath: string;
   private entries = new Map<string, SessionEntry>();
+  private readonly transcript = new ConversationTranscript(this.entries);
+  private transcriptScope = crypto.randomUUID();
+
+  private indexEntry(entry: SessionEntry): void {
+    this.entries.set(entry.id, entry);
+    this.transcript.add(entry);
+  }
   private rootId = "";
   private activeLeaf = "";
   private meta: SessionMeta;
@@ -191,7 +200,7 @@ export class SessionStore {
         cwd: opts.create.cwd,
         version: 1,
       };
-      this.entries.set(header.id, header);
+      this.indexEntry(header);
       this.rootId = header.id;
       this.activeLeaf = header.id;
       this.meta = { createdAt: header.timestamp, cwd: opts.create.cwd };
@@ -216,6 +225,7 @@ export class SessionStore {
   getRevision(): number { return this.revision; }
   get needsRecovery(): boolean { return this.writeFailed; }
   getActiveLeaf(): string { return this.activeLeaf; }
+  getTranscript(): TranscriptIndex { return this.transcript.view(this.activeLeaf, this.transcriptScope); }
   setActiveLeaf(id: string): void {
     this.assertWritable();
     if (this.writes.size) throw new Error("session store append in progress");
@@ -228,6 +238,7 @@ export class SessionStore {
       catch { this.requireRecovery(); }
       throw err;
     }
+    if (id !== this.activeLeaf) this.transcriptScope = crypto.randomUUID();
     this.activeLeaf = id;
     this.revision++;
     this.persistLeaf();
@@ -279,11 +290,13 @@ export class SessionStore {
     const lines: string[] = [];
     const staged: MessageEntry[] = [];
     const newIds: string[] = [];
+    const stagedIds = new Set<string>();
     for (const m of messages) {
       // 8-hex ids can collide; re-roll rather than silently overwrite an
       // existing entry (which would corrupt the parentId chain).
       let id = newEntryId();
-      while (this.entries.has(id) || newIds.includes(id)) id = newEntryId();
+      while (this.entries.has(id) || stagedIds.has(id)) id = newEntryId();
+      stagedIds.add(id);
       const e: MessageEntry = {
         type: "message",
         id,
@@ -303,7 +316,8 @@ export class SessionStore {
     // failed append can't advance activeLeaf past entries the file lacks.
     lines.push(JSON.stringify({ type: "leaf", leafId: parent }));
     await this.appendDurably(lines.join("\n") + "\n");
-    for (const e of staged) this.entries.set(e.id, e);
+    for (const e of staged) this.indexEntry(e);
+    if (parentId !== this.activeLeaf) this.transcriptScope = crypto.randomUUID();
     this.activeLeaf = parent;
     this.revision++;
     this.persistLeaf();
@@ -334,7 +348,7 @@ export class SessionStore {
     };
     // Persist first; commit to memory only after the write succeeds.
     await this.appendDurably(JSON.stringify(e) + "\n" + JSON.stringify({ type: "leaf", leafId: e.id }) + "\n");
-    this.entries.set(e.id, e);
+    this.indexEntry(e);
     this.activeLeaf = e.id;
     this.revision++;
     this.persistLeaf();
@@ -495,6 +509,7 @@ export class SessionStore {
         if (e.type === "session") this.rootId = e.id;
       } catch { /* skip malformed */ }
     }
+    for (const entry of this.entries.values()) this.transcript.add(entry);
     try {
       this.activeLeaf = journalLeaf ?? fs.readFileSync(this.leafPath, "utf-8").trim();
       if (!this.entries.has(this.activeLeaf)) {

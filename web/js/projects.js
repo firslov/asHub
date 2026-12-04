@@ -7,21 +7,26 @@ import { activeSessionId, spaEnabled, switchTo, closeTab, openTabs, sessions, se
 import { effect, signal } from "../vendor/signals-core.js";
 import { t } from "./i18n.js";
 import { features } from "./extensions/feature-state.js";
-import { projectProgressPanel, projectProgressResource } from "./extensions/project-progress.js";
+import { projectWorkflowCounts, selectProjectProgress } from "./extensions/project-progress.js";
 
 const root = document.getElementById("projects");
 export const sidebarProjects = signal([]);
 let groups = sidebarProjects.peek(), visible = false, loading = false, error = "", generation = 0;
-let dialog = null;
+let dialog = null, progressSelection, activeProgress = null;
 let workspaces = {}, pollTimer = null, polling = false, groupPolling = false, workspacePolling = false, statusGeneration = 0;
 let statusReadSeq = 0, groupReadSeq = 0, workspaceReadSeq = 0;
-let refreshRead, pollRead, sessionsRead, loaded = false, hostReadRevision = 0;
+let refreshRead, pollRead, sessionsRead, loaded = false, workflowStatusKnown = false, hostReadRevision = 0;
 const initialRouteSession = globalThis.location?.pathname.match(/^\/([0-9a-f]{4,32})\/?$/)?.[1];
 let defaultOpen, temporaryOpen, viewRevision = 0, revealRevision = 0, focusRevision = 0;
 let appliedGroupPoll = 0;
 const projectPinIcon = '<svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/></svg>';
 const projectCaretIcon = '<svg aria-hidden="true" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m6 4 4 4-4 4"/></svg>';
 const projectMoreIcon = '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><circle cx="4" cy="8" r="1"/><circle cx="8" cy="8" r="1"/><circle cx="12" cy="8" r="1"/></svg>';
+const workflowIcon = shape => `<svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">${shape}</svg>`;
+const workflowIcons = {
+  running: workflowIcon('<rect x="1.6" y="2.1" width="5.1" height="4.5" rx="1.35"/><path d="M4.1 6.8v2.1a2.6 2.6 0 0 0 2.6 2.6h2"/><rect x="9.1" y="9.3" width="5.1" height="4.5" rx="1.35"/>'),
+  confirmation: workflowIcon('<rect x="3.25" y="3.25" width="9.5" height="9.5" rx="1.25" transform="rotate(45 8 8)"/><circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none"/>'),
+};
 const projectDirectoryIcon = '<svg aria-hidden="true" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"><path d="M2 4h4l1.5 2H14v6H2z"/></svg>';
 const expansionKey = "ash.project-expanded";
 const otherExpansionKey = "ash.project-others-expanded";
@@ -53,9 +58,11 @@ function acceptGroups(next, currentRequest) {
   return true;
 }
 function publishGroups(next) {
+  workflowStatusKnown = true;
   groups = next;
   loaded = true;
   sidebarProjects.value = next;
+  syncProjectProgress();
 }
 async function request(body) {
   const res = await fetch("/api/projects", body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : { cache: "no-store", signal: AbortSignal.timeout(10000) });
@@ -77,6 +84,7 @@ function readProjects({ background = false } = {}) {
   }).catch(e => {
     if (host !== hostReadRevision) throw e;
     if (!current() || groups !== before) return groups;
+    workflowStatusKnown = false; // Keep navigation/history, not stale live counts.
     if (!loaded) error = e.message;
     throw e;
   }).finally(() => {
@@ -198,13 +206,17 @@ function buildGroup(p) {
   caret.innerHTML = projectCaretIcon;
   summary.setAttribute("aria-hidden", "true");
   toggle.append(caret, name, count, summary);
-  const view = { block, toggle, name, count, summary, p, members: new Map() };
+  const view = { block, heading, toggle, name, count, summary, p, members: new Map() };
   view.menu = projectMenu(() => view.p);
   view.menu.panel.className += " project-group-actions";
   view.newChat = view.menu.item("", "project-new-chat", newProjectChat);
   view.history = view.menu.item("", "project-history", taskHistory);
   view.manage = view.menu.item("", "project-manage", edit);
-  heading.append(toggle, view.menu.trigger, view.menu.panel); block.append(heading);
+  view.workflows = view.menu.item('', 'project-workflows', ({ id }) => openProjectProgress(id, view.menu.trigger));
+  view.workflows.setAttribute('aria-haspopup', 'dialog');
+  view.progress = button('', () => openProjectProgress(view.p.id, view.progress), 'project-sidebar-progress');
+  view.progress.setAttribute('aria-haspopup', 'dialog');
+  heading.append(toggle, view.progress, view.menu.trigger, view.menu.panel); block.append(heading);
   view.details = el("div", "project-details");
   view.path = el("div", "project-directory");
   view.path.innerHTML = projectDirectoryIcon;
@@ -390,21 +402,41 @@ function render() {
     setClass(v.summary, "project-summary " + (failed ? "failed" : attention ? "attention" : running ? "running" : unread ? "unread" : "queued"));
     setHidden(v.summary, !summary); setText(v.summary, failed ? "×" : attention ? "!" : ""); setTitle(v.summary, summary);
     setAttr(v.toggle, "aria-label", [p.name, members.length, summary].filter(s => s !== "").join(" · "));
-    if (!open && v.menu.panel.matches(":popover-open")) v.menu.panel.hidePopover();
-    setHidden(v.details, !open); setHidden(v.menu.trigger, !open);
+    const { running: workflowRunning, confirmation } = projectWorkflowCounts(p, workflowStatusKnown ? progressSelection : null);
+    const signal = confirmation ? 'confirmation' : workflowRunning ? 'running' : '';
+    const menuVisible = open || !!progressSelection;
+    if (!menuVisible && v.menu.panel.matches(":popover-open")) v.menu.panel.hidePopover();
+    setHidden(v.details, !open); setHidden(v.menu.trigger, !menuVisible);
+    setClass(v.heading, progressSelection ? 'project-heading has-workflows' : 'project-heading');
+    setHidden(v.workflows, !progressSelection);
+    setText(v.workflows, t('projects.collaborationProgress'));
+    setMenuLabel(v.menu, t('projects.actions') + ': ' + p.name);
+    setText(v.newChat, t('projects.newChat'));
+    setText(v.history, t('projects.tasks')); setText(v.manage, t('projects.manage'));
+    if ((focus === v.progress && !signal) || (!menuVisible && (focus === v.menu.trigger || v.menu.panel.contains(focus))) ||
+        (focus === v.workflows && !progressSelection)) {
+      focusFallback = menuVisible ? v.menu.trigger : v.toggle;
+    }
+    setHidden(v.progress, !signal);
+    if (v.workflowSignal !== signal) {
+      v.workflowSignal = signal;
+      v.progress.innerHTML = workflowIcons[signal] ?? '';
+      setAttr(v.progress, 'data-state', signal);
+    }
+    const countsLabel = [confirmation && t('projects.workflowConfirmationCount', { n: confirmation }),
+      workflowRunning && t('projects.workflowRunningCount', { n: workflowRunning })].filter(Boolean).join(t('projects.workflowCountSeparator'));
+    const progressLabel = `${p.name} · ${t('projects.collaborationProgress')}${countsLabel ? t('projects.workflowCountSeparator') + countsLabel : ''}`;
+    setAttr(v.progress, 'aria-label', progressLabel); setTitle(v.progress, progressLabel);
     const memberIds = new Set(members.map(({ s }) => s.instanceId));
     for (const [id, row] of v.members) if (!memberIds.has(id)) { row.row.remove(); v.members.delete(id); }
     if (!open) { v.details.remove(); continue; }
     if (v.details.parentNode !== v.block) v.block.append(v.details);
-    setMenuLabel(v.menu, t("projects.actions") + ": " + p.name);
-    setText(v.newChat, t("projects.newChat"));
-    setText(v.history, t("projects.tasks")); setText(v.manage, t("projects.manage"));
     const branch = p.cwd && workspaces[p.cwd]?.branch;
     const directory = p.cwd && (p.cwd.split(/[\\/]+/).filter(Boolean).at(-1) || p.cwd);
     setText(v.pathLabel, [directory, branch].filter(Boolean).join(" · "));
     setTitle(v.path, [p.cwd, branch].filter(Boolean).join(" · "));
     setHidden(v.path, !p.cwd);
-    const activities = (p.activities ?? []).map(a => a.label);
+    const activities = (workflowStatusKnown ? p.activities ?? [] : []).filter(a => a?.progress === undefined).map(a => a?.label).filter(Boolean);
     const activityText = activities.join(" · "); setText(v.activity, activityText); setTitle(v.activity, activities.join("\n"));
     setClass(v.activity, "project-activity"); setHidden(v.activity, !activityText);
     setHidden(v.empty, !!members.length); setText(v.empty, t("projects.add"));
@@ -523,13 +555,16 @@ async function pollStatus(options) {
   // letting a slow request hold up conversation status updates.
   if (options?.groups !== false && !loading && (!groupPolling || options?.force)) {
     groupPolling = true;
-    const seq = generation, read = ++groupReadSeq;
+    const seq = generation, before = groups, read = ++groupReadSeq;
     const pending = request().then(result => {
       if (read === groupReadSeq && acceptGroups(result, seq === generation)) {
         ++appliedGroupPoll;
         error = ""; render();
       }
       return groups;
+    }).catch(e => {
+      if (read === groupReadSeq && seq === generation && before === groups && workflowStatusKnown) { workflowStatusKnown = false; render(); }
+      throw e;
     }).finally(() => {
       if (pollRead === pending) pollRead = null;
       if (read === groupReadSeq) groupPolling = false;
@@ -556,72 +591,125 @@ async function pollStatus(options) {
   });
   return sessionsRead = pending;
 }
-function projectDialog(title, parent = null) {
-  if (parent ? dialog !== parent || !parent.open : dialog) return null;
-  const opener = document.activeElement;
+function projectDialog(title, { opener = document.activeElement, progress = false, fallback, restoreFocus = () => true } = {}) {
+  if (dialog) return null;
   const node = el('dialog', 'project-dialog');
-  if (!parent) dialog = node;
+  dialog = node;
   const content = el('div', 'project-form');
   const head = el('div', 'project-dialog-head');
-  const heading = el('h2', '', title); heading.id = parent ? 'project-progress-title' : 'project-action-title';
+  const heading = el('h2', '', title); heading.id = progress ? 'project-progress-title' : 'project-action-title';
   node.setAttribute('aria-labelledby', heading.id);
-  const close = button('×', () => node.close(), 'project-manage'); close.setAttribute('aria-label', t('projects.cancel'));
-  head.append(heading, close); content.append(head); node.append(content);
+  const close = button('×', () => node.close(), 'project-manage'); close.setAttribute('aria-label', t(progress ? 'close' : 'projects.cancel'));
+  let projectName;
+  if (progress) {
+    node.classList.add('project-progress-dialog');
+    const titles = el('div', 'project-progress-heading');
+    projectName = el('p', 'project-progress-project'); projectName.id = 'project-progress-project';
+    node.setAttribute('aria-describedby', projectName.id);
+    titles.append(heading, projectName); head.append(titles, close);
+  } else head.append(heading, close);
+  content.append(head); node.append(content);
   node.addEventListener('keydown', ev => ev.stopPropagation());
-  node.addEventListener('close', () => { node.remove(); if (dialog === node) dialog = null; if (opener?.isConnected) opener.focus(); else document.getElementById('sidebar-view-select')?.focus(); });
-  document.body.append(node); node.showModal(); close.focus();
-  return { node, content, close };
-}
-function attachProjectProgress(project, management, isBusy, isDeleting) {
-  let feature, progress;
-  const title = t('projects.collaborationProgress');
-  const trigger = button('', () => {
-    if (!feature || trigger.hidden || progress || isBusy()) return;
-    // Return to the invoking control even on platforms that don't focus clicked buttons.
-    trigger.focus();
-    const view = projectDialog(t('projects.collaborationProgress'), management);
-    if (!view) return;
-    progress = view.node;
-    view.node.classList.add('project-progress-dialog');
-    const body = el('div', 'project-progress-content extension-resource-host');
-    view.content.append(body);
-    let dispose;
-    const selectedFeature = feature;
-    view.node.addEventListener('close', () => { dispose?.(); progress = null; }, { once: true });
-    void import('./extensions/resource-view.js').then(({ mountResource }) => {
-      if (!view.node.open || !management.open) return;
-      dispose = mountResource(body, selectedFeature, projectProgressResource, {
-        projectId: project.id,
-        openConversation(id) {
-          view.node.close();
-          management.close();
-          if (spaEnabled()) void switchTo(id);
-          else window.location.href = '/' + encodeURIComponent(id) + '/';
-        },
-      });
-    }).catch(() => { if (view.node.open) body.textContent = t('projects.loadFailed'); });
-  }, 'project-progress-button');
-  const icon = el('span', 'project-progress-icon');
-  icon.setAttribute('aria-hidden', 'true');
-  icon.innerHTML = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" stroke-linecap="round"><path d="M2.5 3.5v9h11M4.8 9l2.4-2.3 2.1 1.4 3.6-3.7"/></svg>';
-  const label = el('span', 'project-progress-label');
-  const hint = el('span', 'project-progress-hint', t('projects.collaborationProgressHint'));
-  hint.id = 'project-progress-entry-hint';
-  label.append(el('span', 'project-progress-label-title', title), hint);
-  const arrow = el('span', 'project-progress-arrow');
-  arrow.setAttribute('aria-hidden', 'true');
-  trigger.append(icon, label, arrow);
-  trigger.setAttribute('aria-label', title);
-  trigger.setAttribute('aria-describedby', hint.id);
-  trigger.setAttribute('aria-haspopup', 'dialog');
-  const unsubscribe = features.subscribe(snapshot => {
-    const next = snapshot.features.find(f => f.enabled && f.state === 'active' && projectProgressPanel(f));
-    if (feature?.pluginId !== next?.pluginId && progress?.open) progress.close();
-    feature = next;
-    trigger.hidden = !feature || isDeleting();
+  node.addEventListener('close', () => {
+    node.remove();
+    if (dialog === node) dialog = null;
+    if (!restoreFocus()) return;
+    if (progress) {
+      const target = [opener, fallback?.(), document.getElementById('sidebar-view-select')]
+        .find(el => el?.isConnected && !el.disabled && el.getClientRects().length);
+      target?.focus({ preventScroll: true });
+    } else if (opener?.isConnected) opener.focus();
+    else document.getElementById('sidebar-view-select')?.focus();
   });
-  management.addEventListener('close', () => { unsubscribe(); if (progress?.open) progress.close(); }, { once: true });
-  return trigger;
+  document.body.append(node); node.showModal(); close.focus();
+  return { node, content, close, heading, projectName };
+}
+function syncProjectProgress() {
+  if (!activeProgress?.view.node.open) return;
+  const { view, projectId, pluginId } = activeProgress;
+  const project = groups.find(p => p.id === projectId);
+  if (!project || progressSelection?.feature.pluginId !== pluginId || progressSelection.resourceId !== activeProgress.resourceId) {
+    view.node.close(); return;
+  }
+  setText(view.heading, t('projects.collaborationProgress'));
+  setText(view.projectName, project.name);
+  setAttr(view.close, 'aria-label', t('close'));
+}
+function openProjectProgress(projectId, trigger) {
+  if (!progressSelection || trigger.hidden || !groups.some(p => p.id === projectId)) return;
+  const { feature: selectedFeature, resourceId } = progressSelection;
+  let navigating = false;
+  const view = projectDialog(t('projects.collaborationProgress'), {
+    opener: trigger, progress: true, restoreFocus: () => !navigating,
+    fallback: () => {
+      const project = groupViews.get(projectId);
+      return project?.menu.trigger.hidden ? project.toggle : project?.menu.trigger;
+    },
+  });
+  if (!view) return;
+  const binding = activeProgress = { view, projectId, pluginId: selectedFeature.pluginId, resourceId };
+  syncProjectProgress();
+  const body = el('div', 'project-progress-content extension-resource-host');
+  view.content.append(body);
+  let dispose;
+  view.node.addEventListener('close', () => {
+    dispose?.();
+    if (activeProgress === binding) activeProgress = null;
+  }, { once: true });
+  const current = () => activeProgress === binding && view.node.open;
+  void import('./extensions/resource-view.js').then(({ mountResource }) => {
+    if (!current()) return;
+    dispose = mountResource(body, selectedFeature, resourceId, {
+      projectId,
+      openConversation(id, approvalRequestId) {
+        if (!current()) return;
+        if (approvalRequestId && !groups.find(p => p.id === projectId)?.sessionIds.includes(id)) {
+          view.node.close(); toast(t('projects.workflowRequestUnavailable')); return;
+        }
+        navigating = Boolean(approvalRequestId);
+        view.node.close();
+        if (approvalRequestId) {
+          // Keep this explicitly scoped navigation in the current document so
+          // the precise request can be located without storing it in the URL.
+          switchTo(id);
+          revealWorkflowRequest(projectId, selectedFeature.pluginId, resourceId, id, approvalRequestId);
+        } else if (spaEnabled()) void switchTo(id);
+        else window.location.href = '/' + encodeURIComponent(id) + '/';
+      },
+    });
+  }).catch(() => { if (current()) body.textContent = t('projects.loadFailed'); });
+}
+let pendingWorkflowRequest;
+function revealWorkflowRequest(projectId, pluginId, resourceId, id, requestId) {
+  pendingWorkflowRequest?.();
+  const deadline = Date.now() + 4000;
+  let timer, unsubscribe = () => {};
+  const stop = () => {
+    clearTimeout(timer); unsubscribe();
+    document.removeEventListener('pointerdown', stop, true);
+    document.removeEventListener('keydown', stop, true);
+    if (pendingWorkflowRequest === stop) pendingWorkflowRequest = null;
+  };
+  pendingWorkflowRequest = stop;
+  unsubscribe = activeSessionId.subscribe(active => { if (active !== id) stop(); });
+  document.addEventListener('pointerdown', stop, true);
+  document.addEventListener('keydown', stop, true);
+  const check = () => {
+    if (pendingWorkflowRequest !== stop || activeSessionId.peek() !== id || dialog?.open ||
+        progressSelection?.feature.pluginId !== pluginId || progressSelection?.resourceId !== resourceId ||
+        !groups.find(p => p.id === projectId)?.sessionIds.includes(id)) { stop(); return; }
+    const cards = sessions.get(id)?.querySelectorAll('.permission-card[data-request-id]') ?? [];
+    const card = [...cards].find(node => node.dataset.sessionId === id && node.dataset.requestId === requestId && node.getClientRects().length);
+    if (card && !card.classList.contains('decided')) {
+      stop();
+      card.tabIndex = -1;
+      card.scrollIntoView({ block: 'nearest' });
+      card.focus({ preventScroll: true });
+    } else if (card || Date.now() >= deadline) {
+      stop(); toast(t('projects.workflowRequestUnavailable'));
+    } else timer = setTimeout(check, 75);
+  };
+  timer = setTimeout(check, 0);
 }
 function deleteProjectChat(session, project) {
   const view = projectDialog(t('projects.removeChat')); if (!view) return;
@@ -1022,14 +1110,12 @@ function edit(project) {
     currentDialog.addEventListener("close", () => newProjectChat(project), { once: true });
     currentDialog.close();
   }, "project-button project-add-conversation") : null;
-  const progress = project ? attachProjectProgress(project, currentDialog, () => busy || picking || deleting, () => deleting) : null;
   const remove = project ? button(t("projects.delete"), () => {
     if (!deleting) {
       deleting = true; heading.textContent = t("projects.delete"); remove.textContent = t("projects.confirmDelete");
       name.readOnly = true;
       hint.hidden = search.hidden = picker.hidden = save.hidden = directoryLabel.hidden = directoryHint.hidden = browse.hidden = true;
       if (addConversation) addConversation.hidden = true;
-      if (progress) progress.hidden = true;
       review?.sync();
       deleteOptions.hidden = false; keep.focus(); return;
     }
@@ -1084,7 +1170,6 @@ function edit(project) {
   form.append(top, nameLabel, directoryLabel, browse, directoryHint, hint, search, picker, deleteOptions, status, footer); dialog.append(form);
   if (addConversation) form.insertBefore(addConversation, search);
   if (review) form.insertBefore(review.node, search);
-  if (progress) form.insertBefore(progress, hint);
   // Modal keyboard actions must not reach global shortcuts (Escape cancels a turn).
   dialog.addEventListener("keydown", ev => ev.stopPropagation());
   dialog.addEventListener("cancel", ev => { if (busy) ev.preventDefault(); });
@@ -1093,7 +1178,12 @@ function edit(project) {
 }
 if (root) {
   effect(() => { allSessions.value; activeSessionId.value; networkPolicy.value; render(); });
-  document.addEventListener("langchange", render);
+  features.subscribe(({ features: catalog }) => {
+    progressSelection = selectProjectProgress(catalog);
+    syncProjectProgress();
+    render();
+  });
+  document.addEventListener("langchange", () => { syncProjectProgress(); render(); });
   window.addEventListener("focus", () => { if (visible && !dialog) void loadSidebarProjects().catch(() => {}); });
   document.addEventListener("focusin", () => { ++focusRevision; });
   document.addEventListener("ash:host-state-changed", event => {

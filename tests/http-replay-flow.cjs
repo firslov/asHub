@@ -39,6 +39,106 @@ async function fixture(t, onResponse = () => {}) {
   return {h,s,sessions,responses,connect,attached};
 }
 
+async function queueReplayFixture(t, onResponse = () => {}) {
+  const e=env();
+  const h=e.load('src/hub.ts','export const queueAudit={startHub,sseFrame,routeEvent,rebuildReplay,owners:_replayOwners};').queueAudit;
+  class QueueBridge extends Bridge {
+    withdrawQueued() { return true; }
+    updateQueued(_, _query, promote) { return promote ? 'steer' : 'queue'; }
+  }
+  const hub=h.startHub({host:'127.0.0.1',port:0,webRoot:path.join(root,'web'),makeBridge:o=>new QueueBridge(o)});
+  t.after(()=>hub.shutdown());
+  if(!hub.server.listening)await once(hub.server,'listening');
+  const address=hub.server.address(), base=`http://127.0.0.1:${address.port}`;
+  const post=async (url,body)=>fetch(base+url,{method:'POST',body:JSON.stringify(body)});
+  const create=await post('/sessions',{cwd:e.dir,kind:'agent'});
+  assert.equal(create.status,200);
+  const {instanceId:id}=await create.json(), s=h.owners.get(id);
+  hub.server.prependListener('request',(req,res)=>{if(req.url?.startsWith('/events?'))onResponse(req,res);});
+  const connect=async (mode)=>{
+    const response=await fetch(`${base}/events?subs=${id}:${mode}`,{signal:AbortSignal.timeout(8000)});
+    assert.equal(response.status,200);
+    const reader=response.body.getReader(), decoder=new TextDecoder();
+    t.after(()=>reader.cancel());
+    let tail='';
+    return async predicate=>{
+      const events=[];
+      for(;;){
+        const end=tail.indexOf('\n\n');
+        if(end===-1){const {value,done}=await reader.read();assert(!done,'stream ended before frame');tail+=decoder.decode(value,{stream:true});continue;}
+        const raw=tail.slice(0,end);tail=tail.slice(end+2);
+        const data=raw.split('\n').find(line=>line.startsWith('data: '));
+        if(data){const event=JSON.parse(data.slice(6));events.push(event);if(predicate(event))return events;}
+      }
+    };
+  };
+  const frame=(name,payload)=>h.sseFrame({source:id,name,ts:1},payload);
+  const queue=async()=>{const response=await fetch(`${base}/${id}/queue`);assert.equal(response.status,200);return response.json();};
+  return {h,s,id,post,connect,frame,queue};
+}
+const replayEnding=event=>event.meta.name==='hub:replay-done';
+const queuedControls=events=>events.filter(e=>['agent:queued','agent:queue-updated'].includes(e.meta.name));
+
+test('bounded replay does not resurrect a consumed queued prompt when its durable row replaces the query frame', async t => {
+  const {s,id,post,connect,frame,queue}=await queueReplayFixture(t);
+  const query='isolated enqueued note', queueId='consumed', answer='isolated reply after dequeue';
+  const [first,entryId]=await s.store.appendMessages([{role:'user',content:'first question'},{role:'user',content:query},{role:'assistant',content:answer}]);
+  s.replay=[frame('agent:query',{query:'first question',entryId:first}),frame('agent:processing-start',{}),
+    frame('agent:queued',{query,queueId,delivery:'queue'}),frame('agent:queue-updated',{query,queueId,delivery:'steer',revision:1}),
+    frame('agent:query',{query,queueId,entryId,steering:true}),frame('agent:response-segment',{text:answer}),frame('agent:processing-done',{})];
+  assert.deepEqual(await queue(),[]);
+  const withdraw=await post(`/${id}/queue/withdraw`,{id:queueId,requestId:'fixture-consumed-withdraw'});
+  assert.equal(withdraw.status,409);await withdraw.text();
+  const full=await (await connect('all'))(replayEnding);
+  assert.deepEqual(queuedControls(full).map(e=>e.meta.name),['agent:queued','agent:queue-updated']);
+  assert(full.some(e=>e.meta.name==='agent:query'&&e.payload.queueId===queueId));
+  const recent=await (await connect('recent'))(replayEnding);
+  assert(!recent.some(e=>e.meta.name==='agent:query'&&e.payload.queueId===queueId),'durable overlap is projected only once');
+  assert(recent.find(e=>e.meta.name==='hub:conversation-history').payload.context.some(row=>row.id===entryId&&row.text===query));
+  assert.deepEqual(queuedControls(recent),[],'history cannot restore a queue card that is not in the server queue');
+});
+
+test('bounded replay snapshots live queue controls in order and emits later edits after replay', async t => {
+  let release;
+  const {h,s,id,post,connect,frame,queue}=await queueReplayFixture(t,(_req,res)=>{
+    const write=res.write.bind(res);let blocked=true;
+    res.write=(...args)=>{const ok=write(...args);return blocked?false:ok;};
+    release=()=>{blocked=false;res.emit('drain');};
+  });
+  const prompt='same edited prompt', image={id:'fixture-ref',mimeType:'image/png'};
+  const first={id:'live-first',query:prompt,images:[image],delivery:'steer',revision:2,queuedAt:1234};
+  const second={id:'live-second',query:prompt,delivery:'queue',revision:1,queuedAt:5678};
+  const long={id:'long',query:'😀'.repeat(32_000),delivery:'queue'};
+  const withdrawn={id:'withdrawn',query:'not pending',delivery:'queue'};
+  s.queuedItems=new Map([first,second,long,withdrawn].map(item=>[item.id,{...item}]));
+  s.replay=[frame('agent:queued',{query:'outside the window',queueId:first.id}),
+    ...Array.from({length:330},(_,i)=>frame('ui:info',{message:`note ${i}`})),
+    frame('agent:queued',{query:'legacy no-ID frame'}),frame('agent:queued',{query:'before edits',queueId:second.id}),
+    frame('agent:queued',{...withdrawn,queueId:withdrawn.id})];
+  const drop=await post(`/${id}/queue/withdraw`,{id:withdrawn.id,requestId:'fixture-withdraw-pending'});
+  assert.equal(drop.status,200);await drop.json();
+  assert.deepEqual(await queue(),[first,second,long]);
+  const until=await connect('recent');
+  try{
+    for(let n=0;!s.sseClients.size;n++){assert(n<100,'recent subscriber did not attach');await tick();}
+    const changed=await post(`/${id}/queue/update`,{id:first.id,action:'edit',revision:2,query:'new live edit',requestId:'fixture-pending-queue-update'});
+    assert.equal(changed.status,200);assert.equal((await changed.json()).revision,3);
+  }finally{release();}
+  const initial=await until(replayEnding);
+  assert.deepEqual(queuedControls(initial).map(({meta,payload})=>[meta.name,payload]),
+    [first,second,long].map(item=>['agent:queued',{...item,queueId:item.id}]),'snapshot must not inherit old evidence or observe later mutable queue state');
+  assert.deepEqual(queuedControls(initial).slice(0,2).map(e=>e.meta.ts),[first.queuedAt,second.queuedAt],
+    'reconnect keeps the original time for each queued item, even outside the history window');
+  const live=await until(e=>e.meta.name==='agent:queue-updated');
+  assert.equal(live.at(-1).payload.query,'new live edit');assert.equal(live.at(-1).payload.revision,3);
+  const branch=[{role:'user',content:'rebuilt branch text'}], ids=await s.store.appendMessages(branch);
+  await h.rebuildReplay(s,branch,ids);
+  const rebuilt=await until(replayEnding);
+  assert.equal(rebuilt[0].meta.name,'hub:branch-switched');
+  assert.deepEqual(queuedControls(rebuilt).map(({payload})=>[payload.queueId,payload.query,payload.revision]),
+    [[first.id,'new live edit',3],[second.id,prompt,1],[long.id,long.query,undefined]],'branch rebuild keeps the current queue even without old add/update frames');
+});
+
 test('archived HTTP history does not mistake missing committed replay for an empty archive', async t => {
   const e=env(), h=e.hub(), id='abcdef';
   const dir=path.join(e.dir,'hub-sessions');
@@ -115,6 +215,88 @@ test('archive reopened after compaction still shows original turns omitted from 
   }
   for (const [i,file] of files.entries()) assert(fs.readFileSync(file).equals(before[i]),'reading must not rewrite archive data');
   assert.equal(bridgeStarts,0,'reading must not restore the archived kernel');
+});
+
+test('desktop recent history bounds tool-heavy replay and pages original text through a compaction', async t => {
+  const e=env();
+  const h=e.load('src/hub.ts','export const desktopAudit={startHub,rebuildReplay,publishCompaction,sseFrame,routeEvent,owners:_replayOwners};').desktopAudit;
+  const hub=h.startHub({host:'127.0.0.1',port:0,webRoot:path.join(root,'web'),makeBridge:o=>new Bridge(o)});
+  t.after(()=>hub.shutdown());
+  if(!hub.server.listening)await once(hub.server,'listening');
+  const base=`http://127.0.0.1:${hub.server.address().port}`;
+  const {instanceId:id}=await (await fetch(base+'/sessions',{method:'POST',body:JSON.stringify({cwd:e.dir,kind:'agent'})})).json();
+  const s=h.owners.get(id);
+  const rows=Array.from({length:35},(_,i)=>({role:i%2?'assistant':'user',content:`visible-${i}`}));
+  rows.push({role:'assistant',content:'high-content '+ '😃'.repeat(7000)});
+  const ids=await s.store.appendMessages([...rows,...Array(23_542).fill({role:'tool',content:'tool journal entry'})]);
+  const frame=(name,payload)=>h.sseFrame({source:id,name,ts:1},payload);
+  const oldestReplay=frame('agent:query',{query:'visible-0'});
+  h.routeEvent(s,{name:'permission:request',payload:{requestId:'approval-outside-window',action:'Review fixture'}});
+  const pendingFrame=s.pendingPermissions.get('approval-outside-window').replayFrame;
+  const tools=Array.from({length:23_542},(_,i)=>frame('agent:tool-started',{toolCallId:'tool-'+i,name:'fixture'}));
+  s.replay=[oldestReplay,pendingFrame,...tools.slice(0,-400),
+    frame('agent:query',{query:'visible-34',entryId:ids[34]}),...tools.slice(-400),
+    frame('agent:response-segment',{text:rows.at(-1).content}),frame('agent:response-segment',{text:'unpersisted tail'})];
+  const stream=await fetch(`${base}/events?subs=${id}:recent`, {headers:{accept:'text/event-stream'}});
+  assert.equal(stream.status,200,stream.ok?'':await stream.text());
+  assert.match(stream.headers.get('content-type'),/text\/event-stream/);
+  const reader=stream.body.getReader();
+  t.after(()=>reader.cancel());
+  const decoder=new TextDecoder();let pending='',wireBytes=0;
+  const until=async name=>{
+    const out=[];
+    for(;;){
+      const end=pending.indexOf('\n\n');
+      if(end<0){const {value,done}=await reader.read(); assert.equal(done,false,JSON.stringify(out.map(f=>f.meta.name))+pending.slice(0,300)); wireBytes+=value.byteLength;pending+=decoder.decode(value,{stream:true});continue;}
+      const raw=pending.slice(0,end);pending=pending.slice(end+2);
+      const line=raw.split('\n').find(l=>l.startsWith('data: '));
+      if(line){const event=JSON.parse(line.slice(6));out.push(event);if(event.meta.name===name)return out;}
+    }
+  };
+  const first=await until('hub:replay-done');
+  const window=first.find(f=>f.meta.name==='hub:conversation-history').payload;
+  assert(first.length<=330 && wireBytes<256*1024,`unexpected first paint: ${first.length} frames, ${wireBytes} bytes`);
+  assert.equal(window.context.length,24,'tool volume must not decide visible message count');
+  assert.equal(window.context[0].text,'visible-12');
+  assert(window.context.some(m=>m.text==='visible-34'));
+  assert(window.context.some(m=>m.text.startsWith('high-content')));
+  assert.deepEqual(first.filter(f=>f.meta.name==='agent:response-segment').map(f=>f.payload.text), ['unpersisted tail']);
+  assert(!first.some(f=>f.meta.name==='agent:query'),'the recovered owner is a proof, not another displayed message');
+  assert(first.some(f=>f.meta.name==='agent:processing-done'),'the inactive replay suffix is not left running');
+  assert.equal(first.find(f=>f.meta.name==='permission:request').payload.pending,true,'a live approval must not disappear behind history bounds');
+  h.routeEvent(s,{name:'permission:resolved',payload:{requestId:'approval-outside-window',outcome:'denied'}});
+  const get=(key,token)=>fetch(`${base}/${id}/conversation-history?${key}=${encodeURIComponent(token)}`);
+  const savedTools=await (await get('detail',window.activity.cursor)).json();
+  assert.equal(window.activity.count,23542);
+  assert.equal(savedTools.records.length,12);
+  assert(savedTools.records.every(record=>record.output.text==='tool journal entry'));
+  assert(savedTools.more);
+  const long=window.context.at(-1);
+  let complete=long.text, token=long.more;
+  while(token){const result=await (await get('detail',token)).json();complete+=result.text;token=result.more;}
+  assert.equal(complete,rows.at(-1).content);
+  const firstPage=await (await get('before',window.before)).json();
+  assert.equal(firstPage.messages.length,12);
+  assert.equal(firstPage.messages.at(-1).text,'visible-11');
+  assert.equal((await get('before',window.before+'x')).status,409);
+  const leaf=s.store.getActiveLeaf(), currentFrames=s.replay.slice();
+  const cut=s.store.getTranscript().latest;
+  await s.store.appendCompaction(cut,50_000);
+  await h.publishCompaction(s,s.store.buildMessages());
+  const notice=await until('hub:compaction-marker');
+  assert(!notice.some(f=>f.meta.name==='hub:branch-switched'));
+  assert.equal(s.replay[0],currentFrames[0]);
+  assert.equal((await get('before',window.before)).status,200,'model compaction does not expire a display cursor');
+  s.store.setActiveLeaf(leaf);
+  const view=s.store.buildBranchWithIds();
+  await h.rebuildReplay(s,view.messages,view.entryIds);
+  const switched=await until('hub:replay-done');
+  assert(switched.length<=326,'explicit branch replacement is bounded for desktop');
+  assert.equal(switched[0].meta.name,'hub:branch-switched');
+  assert.equal((await get('before',window.before)).status,409);
+  assert.equal((await get('detail',long.more)).status,409);
+  assert.equal((await get('detail',window.activity.cursor)).status,409,'tools use the same branch isolation as prose');
+  await reader.cancel();
 });
 
 test('a restored compacted branch archives original turns without context-drop placeholder rows', async t => {

@@ -66,7 +66,10 @@ const permissions = new Map();
 const pendingDecisions = new Set();
 const sessionActionBusy = new Set();
 const permissionRecords = new Map();
-let pluginEntries = [], pluginResourceDispose = null;
+let pluginEntries = [], pluginResourceDispose = null, progressBinding = null, workflowStatusKnown = false;
+// Old project names/history remain navigable after a transient error. Counts
+// describe live obligations, so never keep presenting a cached count as fresh.
+function forgetWorkflowStatus() { if (workflowStatusKnown) { workflowStatusKnown = false; renderSessions(); } }
 let groups = [], viewFilter = 'browse', capabilities = {}, capabilitiesDevice = '', catalogRequest = 0, taskView = 0;
 let modelInfo = {}, modelRevision = 0, modelPicker = null, todo = null, turnOutcome = '', usage = null;
 const phases = new Set(), toolSteps = new Map();
@@ -112,6 +115,58 @@ function pluginEntryIsShared(entry) {
   return sessions.some(s => s.instanceId === entry.sessionId)
     && pluginEntries.some(e => e.sessionId === entry.sessionId && e.pluginId === entry.pluginId
       && e.key === entry.key && e.resource === entry.resource);
+}
+function sessionProjects() { return new Map(sessions.map(s=>[s.instanceId,s.projectId])); }
+function progressSources(project, live) {
+  if (!project || !capabilities.pluginResources || !Array.isArray(project.progressSources)) return [];
+  live ??= sessionProjects();
+  const members=new Set(project.sessionIds);
+  return project.progressSources.filter(e=>e && members.has(e.sessionId) && live.has(e.sessionId)
+    && (live.get(e.sessionId)===undefined || live.get(e.sessionId)===project.id)
+    && typeof e.pluginId==='string' && /^[a-z0-9][a-z0-9-]{0,79}$/.test(e.pluginId)
+    && typeof e.resourceId==='string' && /^[a-z][a-z0-9-]{0,79}$/.test(e.resourceId)
+    && ('placement' in e ? e.placement?.kind==='project-progress' && typeof e.placement.projectId==='string' && /^[a-zA-Z0-9-]{1,100}$/.test(e.placement.projectId) && e.placement.projectId===project.id
+      : e.resourceId===`progress-${project.id}-${e.sessionId}`));
+}
+function workflowCounts(sources) {
+  let running=0,confirmation=0; if(!workflowStatusKnown)return {running,confirmation}; const owners=new Set();
+  for(const s of sources){const n=s.progress,key=JSON.stringify([s.pluginId,s.sessionId]);
+    if(!n||![n.running,n.confirmation].every(v=>Number.isSafeInteger(v)&&v>=0&&v<=1_000_000)||owners.has(key))continue;
+    owners.add(key);running+=n.running;confirmation+=n.confirmation;
+  }
+  return {running,confirmation};
+}
+const workflowIcon = confirm => `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${confirm?'<path d="m7.1 1.9-5.2 5.2a1.25 1.25 0 0 0 0 1.8l5.2 5.2a1.25 1.25 0 0 0 1.8 0l5.2-5.2a1.25 1.25 0 0 0 0-1.8L8.9 1.9a1.25 1.25 0 0 0-1.8 0Z"/><circle cx="8" cy="8" r="1.3" fill="currentColor" stroke="none"/>':'<rect x="1.6" y="2.1" width="5.1" height="4.5" rx="1.3"/><path d="M4.1 6.8v2.1a2.6 2.6 0 0 0 2.6 2.6h2"/><rect x="9.1" y="9.3" width="5.1" height="4.5" rx="1.3"/>'}</svg>`;
+function showProgress(projectId, indicator=false) {
+  const project=groups.find(p=>p.id===projectId), catalog=progressSources(project), did=device;
+  if(!onlineDevice())return;
+  const {confirmation}=workflowCounts(catalog);
+  const sources=indicator?catalog.filter(s=>{const n=workflowCounts([s]);return confirmation?n.confirmation:n.running}):catalog;
+  const auth=authGeneration, view=generation;
+  const restore=()=>{
+    if(auth!==authGeneration || view!==generation || did!==device)return;
+    const group=[...$('sessions').querySelectorAll('[data-group-id]')].find(e=>e.dataset.groupId===projectId);
+    const target=[group?.querySelector(indicator?'.nav-workflow-signal':'.nav-progress'),group?.querySelector('.nav-group-toggle'),$('view-filter')].find(e=>e && !e.disabled && e.getClientRects().length);
+    target?.focus({preventScroll:true});
+  };
+  const open=e=>{
+    const shared=()=>device===did && devices.some(d=>d.id===did&&d.online) && progressSources(groups.find(p=>p.id===projectId)).some(v=>v.pluginId===e.pluginId&&v.resourceId===e.resourceId&&v.sessionId===e.sessionId);
+    if(!shared())return;
+    return openPluginResource({label:project.name+' · 工作流',sessionId:e.sessionId,resource:e.resourceId,pluginId:e.pluginId,projectId},shared,restore);
+  };
+  if(sources.length===1)return open(sources[0]);
+  if(sources.length) {
+    const titles=new Map(sessions.map(s=>[s.instanceId,s.title||'协调对话']));
+    const label=e=>titles.get(e.sessionId)||'协调对话', counts=new Map(), resourceCounts=new Map();
+    for(const e of sources){const title=label(e),key=JSON.stringify([title,e.resourceId]);counts.set(title,(counts.get(title)||0)+1);resourceCounts.set(key,(resourceCounts.get(key)||0)+1);}
+    modal(project.name+' · 选择协调对话',sources.map(e=>{
+      const title=label(e), ref=resourceCounts.get(JSON.stringify([title,e.resourceId]))>1?`${e.pluginId}/${e.resourceId}`:e.resourceId;
+      return button(counts.get(title)>1?`${title} · ${ref}`:title,()=>open(e));
+    }),restore);
+    // Don't leave stale coordinator names or buttons visible after revocation.
+    const identity=s=>JSON.stringify([s.pluginId,s.resourceId,s.sessionId]);
+    progressBinding=()=>{const live=progressSources(groups.find(p=>p.id===projectId)); return device===did && onlineDevice() && sources.every(s=>live.some(v=>identity(v)===identity(s)));};
+  }
 }
 function projectMembers(project) {
   const members = sessions.filter(s => !pluginEntryFor(s.instanceId) && (s.projectId !== undefined ? s.projectId === project.id : project.sessionIds.includes(s.instanceId)));
@@ -178,8 +233,14 @@ function closeArtifactDownload() {
   pending?.controller.abort();
   if (pending?.objectURL) URL.revokeObjectURL(pending.objectURL);
 }
-$('modal').addEventListener?.('close', () => { if (!$('modal').open) {closeArtifactDownload();pluginResourceDispose?.();pluginResourceDispose=null;} });
-function modal(title, contents) { pluginResourceDispose?.();pluginResourceDispose=null; cancelSessionRestore(); closeArtifactDownload(); modelPicker = null; $('modal').classList.toggle('model-dialog', false); taskView++; $('modal-title').textContent = title; $('modal-body').replaceChildren(...contents); if (!$('modal').open) $('modal').showModal(); }
+let workflowReturnFocus=null;
+$('modal').addEventListener?.('close', () => {
+  if ($('modal').open) return;
+  closeArtifactDownload();pluginResourceDispose?.();pluginResourceDispose=null;
+  const restore=workflowReturnFocus;workflowReturnFocus=null;
+  if(!document.activeElement || document.activeElement===document.body || $('modal').contains(document.activeElement))restore?.();
+});
+function modal(title, contents, restore=null) { workflowReturnFocus=restore;progressBinding=null; pluginResourceDispose?.();pluginResourceDispose=null; cancelSessionRestore(); closeArtifactDownload(); modelPicker = null; $('modal').classList.toggle('model-dialog', false); taskView++; $('modal-title').textContent = title; $('modal-body').replaceChildren(...contents); if (!$('modal').open) $('modal').showModal(); }
 $('modal-close').onclick = () => $('modal').close();
 function button(label, action, cls = 'choice') { const b = el('button', label, cls), epoch = authGeneration; b.onclick = async () => { if (epoch !== authGeneration) return; b.disabled = true; try { await action(); } catch (e) { if (epoch === authGeneration) notice(e.message); } finally { b.disabled = false; } }; return b; }
 function recovery(code) { modal('保存账号恢复码', [el('p', '仅显示一次，请保存在安全的位置。恢复账号会撤销所有已绑定设备。'), el('pre', code), button('已保存', () => $('modal').close())]); }
@@ -339,7 +400,7 @@ async function refreshDevices() {
   // Polling, manual refresh and foreground recovery can overlap. Only the
   // latest request may change connectivity or surface a connection warning.
   const current = () => user && epoch === authGeneration && g === generation && request === deviceRequest;
-  const onFailure = error => { if (current()) notice(error.message, 'device-refresh'); };
+  const onFailure = error => { if (current()) { forgetWorkflowStatus(); notice(error.message, 'device-refresh'); } };
   const clearWarning = () => { if (current() && noticeSource === 'device-refresh') notice(); };
   let list;
   try { list = await api('devices'); } catch (e) { onFailure(e); return false; }
@@ -358,7 +419,13 @@ async function refreshDevices() {
   const d = devices.find(d => d.id === device);
   $('device-status').textContent = d ? (d.online ? '● 电脑在线' : '○ 电脑离线') : '尚未绑定电脑';
   $('new-chat').disabled = !d?.online; controls();
-  if (!d?.online) { catalogRequest++; closeSource(); controls(); clearWarning(); return true; }
+  if (!d?.online) {
+    catalogRequest++; workflowStatusKnown=false;
+    // Only redraw a directory we actually loaded for this device. A new or
+    // removed device has no shared rows to render, not an empty online catalog.
+    if (device && sessionListDevice===device) renderSessions(); else syncProgressBinding();
+    closeSource(); controls(); clearWarning(); return true;
+  }
   try { await refreshSessions(); } catch (e) { onFailure(e); return false; }
   if (!current()) return false;
   clearWarning();
@@ -398,6 +465,7 @@ function sessionRow(s, project, context = false, recent = false) {
   return b;
 }
 function renderNavigation() {
+  const liveProjects = sessionProjects();
   const nodes = [], recent = navigation.recent.map(id => sessions.find(s => s.instanceId === id)).filter(s => s && !pluginEntryFor(s.instanceId)).slice(0, 3);
   if (recent.length) {
     nodes.push(el('p', '最近使用', 'nav-section-label'));
@@ -420,10 +488,25 @@ function renderNavigation() {
     toggle.dataset.navKey = 'group:' + id; toggle.setAttribute('aria-expanded', String(opened));
     const chevron = el('span', '›', 'nav-chevron'); chevron.setAttribute('aria-hidden', 'true');
     toggle.append(chevron, el('span', title, 'nav-group-name'), el('small', String(members.length), 'nav-count'));
-    group.append(toggle);
-    if (Array.isArray(project?.activities)) for (const a of project.activities) group.append(el('small', a.label, 'nav-work-status'));
+    const sources=progressSources(project,liveProjects), stats=workflowCounts(sources);
+    if(onlineDevice() && (stats.confirmation||stats.running)) {
+      const head=el('div',undefined,'nav-group-head'); const confirmed=stats.confirmation>0;
+      const indicator=button('',()=>{if(did===device)return showProgress(id,true)},'nav-workflow-signal');
+      indicator.type='button';indicator.dataset.navKey='workflow:'+id;indicator.dataset.state=confirmed?'confirmation':'running';
+      const label=[`${title} · 工作流`,confirmed?`${stats.confirmation} 条需在桌面确认`:'',stats.running?`${stats.running} 条进行中`:''].filter(Boolean).join('，');
+      indicator.innerHTML=workflowIcon(confirmed);indicator.title=label;indicator.setAttribute('aria-label',label);indicator.setAttribute('aria-haspopup','dialog');head.append(toggle,indicator);group.append(head);
+    } else group.append(toggle);
+    // Older publishers included terminal grants in activity hints. A stalled
+    // coordinator, however, may only be paused; don't hide actionable work.
+    if (workflowStatusKnown && onlineDevice() && Array.isArray(project?.activities)) for (const a of project.activities) {
+      if (a && !['completed','limited'].includes(a.state) && typeof a.label==='string' && project.sessionIds.includes(a.sessionId)) group.append(el('small', a.label, 'nav-work-status'));
+    }
     if (opened) {
       const body = el('div', undefined, 'nav-members');
+      if (sources.length) {
+        const plans=button('工作流',()=>{if(did===device)return showProgress(project.id);},'nav-project-tasks nav-progress'); plans.disabled=!onlineDevice();
+        plans.dataset.navKey='progress:'+id;body.append(plans);
+      }
       if (project && capabilities.tasks) {
         const tasks = button('协作任务', () => { if (did === device) return showTasks(project); }, 'nav-project-tasks');
         tasks.dataset.navKey = 'tasks:' + id; body.append(tasks);
@@ -558,23 +641,42 @@ function renderPluginEntries() {
     return row;
   }));
 }
-async function openPluginResource(entry){
+async function openPluginResource(entry, progressShared, restore=null){
   const did=device,sid=entry.sessionId,g=generation;
-  const container=el('div','','plugin-resource-container');modal(entry.label,[container]);const ticket=taskView;
-  const valid=()=>did===device && g===generation && ticket===taskView && $('modal').open && pluginEntryIsShared(entry);
+  const ref={session:sid,pluginId:entry.pluginId,resourceId:entry.resource,...(progressShared?{projectId:entry.projectId}:{})};
+  const container=el('div','','plugin-resource-container');
+  const info=progressShared?el('p','','nav-workflow-readonly'):null;
+  const syncInfo=()=>{if(!info)return;const src=progressSources(groups.find(p=>p.id===entry.projectId)).find(s=>s.pluginId===entry.pluginId&&s.resourceId===entry.resource&&s.sessionId===sid);
+    const n=workflowCounts(src?[src]:[]).confirmation;info.textContent=!workflowStatusKnown?'工作流状态暂不可用 · 此处仅供查看':n?`${n} 条工作流需在桌面确认 · 此处仅供查看`:'只读 · 在桌面端管理工作流';};
+  syncInfo();modal(entry.label,info?[info,container]:[container],restore);const ticket=taskView;
+  if(progressShared)progressBinding=()=>{if(!progressShared())return false;syncInfo();return true;};
+  const valid=()=>did===device && g===generation && ticket===taskView && $('modal').open && (progressShared?progressShared():pluginEntryIsShared(entry));
   try{
     const {mountResource}=await import('./plugin-resource-view.js');if(!valid())return;
     pluginResourceDispose=mountResource(container,{pluginId:entry.pluginId},entry.resource,{
-      request:async(body,signal)=>{if(!valid()||signal.aborted)throw Error('页面已切换');const requestId=body?crypto.randomUUID():undefined;
-        let result=await rpc('plugin-resource',{session:sid,pluginId:entry.pluginId,resourceId:entry.resource,...(body?{body,requestId}:{})},did);
-        if(body){const receipt=result.state==='done'?result.result:await waitRequest(requestId,did);if(!valid()||signal.aborted)throw Error('页面已切换');result=await rpc('plugin-resource',{session:sid,pluginId:entry.pluginId,resourceId:entry.resource,receipt:receipt.resourceReceipt},did);}
+      request:async(body,signal)=>{if(!valid()||signal.aborted)throw Error('页面已切换');
+        if(progressShared && body && (body.action!=='browse'||body.confirm))throw Error('工作流仅支持浏览');
+        const requestId=body?crypto.randomUUID():undefined;
+        let result=await rpc('plugin-resource',{...ref,...(body?{body,requestId}:{})},did,body?undefined:signal);
+        if(body){
+          // Progress browse is read-only. Its receipt polling belongs to the
+          // dialog and should stop when it closes or loses its binding.
+          const receipt=result.state==='done'?result.result:await waitRequest(requestId,did,progressShared?signal:undefined);
+          if(!valid()||signal.aborted)throw Error('页面已切换');
+          result=await rpc('plugin-resource',{...ref,receipt:receipt.resourceReceipt},did,signal);
+        }
         if(!valid()||signal.aborted)throw Error('页面已切换');return result;},
       openConversation:id=>{if(valid()&&id===sid){$('modal').close();void openSession(id);}}
     });
   }catch(e){if(valid())container.textContent=e.message;}
 }
+function syncProgressBinding() {
+  if(!progressBinding)return;
+  if(!$('modal').open)progressBinding=null;
+  else if(!progressBinding())modal('工作流',[el('p','共享范围已变更或设备离线，请返回项目重新打开。')],workflowReturnFocus);
+}
 function renderSessions() {
-  renderPluginEntries();
+  syncProgressBinding();renderPluginEntries();
   syncSessionSearch(); syncWorkspaceView(); syncChatTitle(); syncSessionActions();
   const selected = groups.find(p => 'project:' + p.id === viewFilter);
   if (viewFilter.startsWith('project:') && !selected) viewFilter = 'browse';
@@ -587,7 +689,7 @@ function renderSessions() {
   const focused = document.activeElement?.dataset?.navKey;
   // Polling may finish between pointer-down and pointer-up. Keep the existing
   // targets (and native touch scrolling) when their rendered state is unchanged.
-  const signature = JSON.stringify([authGeneration, user, device, session, viewFilter, query, sessions, groups, !!capabilities.tasks, navigation, pluginEntries]);
+  const signature = JSON.stringify([authGeneration, user, device, session, viewFilter, query, sessions, groups, workflowStatusKnown, onlineDevice(), !!capabilities.tasks, !!capabilities.pluginResources, navigation, pluginEntries]);
   if (list._navigationSignature === signature && list.children.length) return;
   let nodes;
   if (viewFilter === 'browse' && !query) nodes = renderNavigation();
@@ -606,7 +708,8 @@ function renderSessions() {
   }
   list.replaceChildren(...nodes);
   list._navigationSignature = signature;
-  const replacement = focused ? [...list.querySelectorAll('[data-nav-key]')].find(e => e.dataset.navKey === focused) : null;
+  const focusTargets=focused?[...list.querySelectorAll('[data-nav-key]')]:[];
+  const replacement=focusTargets.find(e=>e.dataset.navKey===focused) ?? (focused?.startsWith('workflow:') ? focusTargets.find(e=>e.dataset.navKey==='group:'+focused.slice(9)) : null);
   replacement?.focus({preventScroll:true});
   sidebar.scrollTop = top; list.scrollTop = listTop;
   if (focused && !replacement) ($('session-search-panel')?.hidden === false ? $('session-search-toggle') : $('view-filter')).focus();
@@ -616,7 +719,8 @@ async function refreshSessions() {
   // Discover rendering capabilities alongside access, so images/queued messages
   // work on the first replay without an extra network round trip.
   const capabilityRead = capabilitiesDevice !== d ? rpc('capabilities').catch(() => null) : null;
-  const list = await rpc('sessions'); if (d !== device || g !== generation || request !== catalogRequest) return;
+  let list; try { list=await rpc('sessions'); } catch (error) { if(d===device && g===generation && request===catalogRequest)forgetWorkflowStatus(); throw error; }
+  if (d !== device || g !== generation || request !== catalogRequest) return;
   sessions = list; sessionListDevice = d; syncWorkspaceView();
   const shared = new Set(list.map(s => s.instanceId));
   pluginEntries = pluginEntries.filter(e => shared.has(e.sessionId));
@@ -657,8 +761,8 @@ async function refreshSessions() {
     if (session && !source) resumeStream();
   }
   if (capabilities.projects) {
-    try { const result = await rpc('project-groups'); if (d !== device || g !== generation || request !== catalogRequest) return; groups = result; }
-    catch { if (d !== device || g !== generation || request !== catalogRequest) return; metadataFailed = true; }
+    try { const result = await rpc('project-groups',capabilities.pluginResources?{progress:true}:{}); if (d !== device || g !== generation || request !== catalogRequest) return; if(!Array.isArray(result))throw Error('无效的项目目录'); groups = result; workflowStatusKnown=true; }
+    catch { if (d !== device || g !== generation || request !== catalogRequest) return; forgetWorkflowStatus(); metadataFailed = true; }
   }
   if (capabilities.pluginResources) {
     try {
@@ -714,28 +818,35 @@ $('view-filter').onclick = () => {
 };
 const taskStatusLabels = { queued: '排队中', running: '进行中', completed: '已完成', failed: '未完成', cancelled: '已停止', interrupted: '已中断' };
 const inlineReviewLabel = '只读评审';
-async function showTasks(project) {
+const taskEnded = state => ['completed','failed','cancelled','interrupted'].includes(state);
+async function showTasks(project, history=false) {
   const g = generation, did = device;
   modal(project.name + ' · 协作任务', [el('p', '正在读取…')]); const ticket = taskView;
   const valid = () => g === generation && ticket === taskView && $('modal').open;
   try {
     const tasks = await rpc('project-tasks', { projectId: project.id, includeReviews: true }, did); if (!valid()) return;
     const title = id => sessions.find(s => s.instanceId === id)?.title || '对话';
-    modal(project.name + ' · 协作任务', [button('刷新', () => showTasks(project), 'text-button'), ...tasks.map(task => {
-      const review = task.taskProfile === 'inline-review';
-      const b = button('', () => showTask(project, task), 'choice task-choice');
-      b.append(el('span', `${title(task.sourceId)} → ${review ? '评审员' : title(task.recipientId)}`, 'task-route'),
-        el('strong', review ? inlineReviewLabel : task.message || '协作任务'), el('small', taskStatusLabels[task.state] || task.state)); return b;
-    }), ...(!tasks.length ? [el('p', '暂无已共享的协作任务')] : [])]);
-  } catch (e) { if (valid()) modal('无法读取协作任务', [el('p', e.message), button('重试', () => showTasks(project))]); }
+    const draw=ended=>{
+      const rows=tasks.filter(t=>taskEnded(t.state)===ended), n=tasks.filter(t=>taskEnded(t.state)).length;
+      const toolbar=el('div',undefined,'task-list-tools');
+      if(ended||n)toolbar.append(button(ended?'返回当前任务':`已结束的任务（${n}）`,()=>draw(!ended),'text-button'));
+      toolbar.append(button('刷新',()=>showTasks(project,ended),'text-button'));
+      modal(project.name+(ended?' · 已结束的任务':' · 协作任务'),[toolbar,...rows.map(task=>{
+        const review=task.taskProfile==='inline-review', b=button('',()=>showTask(project,task,ended),'choice task-choice');
+        b.append(el('span',`${title(task.sourceId)} → ${review?'评审员':title(task.recipientId)}`,'task-route'),
+          el('strong',review?inlineReviewLabel:task.message||'协作任务'),el('small',task.state==='completed'?'执行已结束':taskStatusLabels[task.state]||task.state));return b;
+      }),...(!rows.length?[el('p',ended?'暂无已结束的共享任务':'暂无进行中的共享任务')]:[])]);
+    };
+    draw(history);
+  } catch (e) { if (valid()) modal('无法读取协作任务', [el('p', e.message), button('重试', () => showTasks(project,history))]); }
 }
-async function showTask(project, task) {
+async function showTask(project, task, history=false) {
   const g = generation, did = device, review = task.taskProfile === 'inline-review';
   const article = el('article', undefined, 'message reply task-output'), error = el('p', '', 'task-error');
   const status = el('small', taskStatusLabels[task.state] || '', 'task-route'); status.setAttribute('role', 'status');
   const more = el('button', review ? '刷新进度' : '继续读取', 'choice'); more.type = 'button'; more.onclick = load;
   let offset = 0, text = '';
-  modal(review ? inlineReviewLabel : '协作结果', [button('返回任务列表', () => showTasks(project), 'text-button'),
+  modal(review ? inlineReviewLabel : '协作结果', [button('返回任务列表', () => showTasks(project,history), 'text-button'),
     ...(review ? [status, el('p', '仅查看最终评审结论；评审材料和授权由桌面端管理。', 'task-route')] : [el('p', task.message)]),
     error, article, more]); const ticket = taskView;
   const valid = () => g === generation && ticket === taskView && $('modal').open;
@@ -1008,7 +1119,50 @@ function controls() {
   $('delivery-mode').hidden = !session || !streamReady || !activity || !capabilities.steering;
   $('delivery-mode').textContent = deliveryMode === 'steer' ? '中途补充' : '排队发送';
   $('delivery-mode').title = deliveryMode === 'steer' ? '当前思考和工具调用结束后接入，点击切换为排队' : '当前任务结束后处理，点击切换为中途补充'; syncWorkspaceView(); const enabled = !!session && devices.some(d => d.id === device && d.online) && streamReady; $('query').disabled = !enabled; $('send').disabled = !enabled || sending; $('model').disabled = !enabled || activity; $('image-input').disabled = !enabled; $('stop').hidden = !enabled || !activity; modelPicker?.render(); renderQueue(); }
-let fullHistory = false;
+let fullHistory = false, pagedHistory = false, conversationHistory = null;
+let historyReplayAnchor = null, awaitingHistory = false;
+function receiveConversationHistory(metadata) {
+  const presentation = globalThis.AsHubConversationHistory;
+  if (!presentation) return;
+  pagedHistory = true; fullHistory = false;
+  const messages = $('messages');
+  messages.querySelector('.history-window')?.remove();
+  if (conversationHistory && typeof metadata.boundary === 'string' && metadata.boundary && conversationHistory.boundary === metadata.boundary) {
+    conversationHistory.resume(metadata);
+  } else {
+    conversationHistory?.dispose();
+    if (historyReplayAnchor) {
+      historyReplayAnchor = null; followingBottom = true;
+      if (batchingFrames) batchNear = true;
+    }
+    const g = generation, did = device, sid = session, auth = authGeneration;
+    conversationHistory = presentation.create(messages, metadata, {
+      current: () => g === generation && did === device && sid === session && auth === authGeneration && !viewHidden(),
+      read: (mode, cursor, signal) => rpc('conversation-history', { session: sid, cursor, mode }, did, signal),
+      onRead: () => readHistory(false),
+      onPosition: () => { lastScrollTop = messages.scrollTop; scroll(nearBottom()); },
+      resync: () => { readHistory(false); connectStream(); },
+    });
+  }
+  awaitingHistory = false;
+  if (!conversationHistory.root.isConnected) messages.prepend(conversationHistory.root);
+}
+function finishHistoryReplay() {
+  if (awaitingHistory) {
+    // A publisher may reconnect without the paged protocol. Retire its
+    // old pages and show the legacy preview negotiated by this replay.
+    conversationHistory?.dispose(); conversationHistory = null;
+    const legacy = $('messages').querySelector('.history-window');
+    if (legacy) legacy.hidden = false;
+    followingBottom = true;
+    if (batchingFrames) batchNear = true;
+  } else if (historyReplayAnchor) {
+    const messages = $('messages');
+    globalThis.AsHubConversationHistory?.restore(messages, historyReplayAnchor);
+    lastScrollTop = messages.scrollTop;
+  }
+  awaitingHistory = false; historyReplayAnchor = null;
+}
 let frameQueue = [], frameTimer = null, batchingFrames = false, batchNear = false;
 function clearFrameQueue() { clearTimeout(frameTimer); frameTimer = null; frameQueue = []; }
 function enqueueFrame(data) {
@@ -1044,12 +1198,24 @@ function resolvePermission(requestId, outcome) {
   }
   card?.remove();
 }
-function resetMessages() {
-  followingBottom = true; readerScrolling = false; lastScrollTop = 0;
-  if (batchingFrames) batchNear = true;
+function resetMessages({ preserveHistory = false } = {}) {
+  // Each replay chooses its own protocol from the frames it receives.
+  pagedHistory = false;
+  if (preserveHistory && conversationHistory) {
+    if (!historyReplayAnchor && !nearBottom() && conversationHistory.root.isConnected) {
+      historyReplayAnchor = globalThis.AsHubConversationHistory.capture($('messages'));
+    }
+    conversationHistory.pause(); awaitingHistory = true;
+  } else {
+    conversationHistory?.dispose(); conversationHistory = null;
+    historyReplayAnchor = null; awaitingHistory = false;
+  }
+  followingBottom = !historyReplayAnchor; readerScrolling = false; lastScrollTop = 0;
+  if (batchingFrames) batchNear = followingBottom;
   if (modelPicker) { modelPicker = null; taskView++; $('modal').close(); }
   clearTimeout(renderTimer); renderTimer = null; reply = null; liveSegment = false; details = null; todo = null;
   permissions.clear(); permissionRecords.clear(); phases.clear(); toolSteps.clear(); agentSteps.clear(); diagnosticOwners.clear(); subagentLaunchOwners.clear(); turnOutcome = ''; modelInfo = {}; modelRevision++; usage = null; streamPaused = false;
+  globalThis.AsHubConversationPresentation.resetCompactions($('messages'));
   $('usage').textContent = ''; $('messages').replaceChildren(); setActivity(false);
 }
 function phaseLabel(phase) {
@@ -1306,7 +1472,8 @@ async function showArtifactDownload(url, name, did) {
     } else status.textContent = '下载将在独立页面打开，当前对话会保留';
     actions.append(download);
   } catch (e) {
-    if (current()) status.textContent = e.name === 'AbortError' ? '文件准备超时，请关闭后重试' : e.message;
+    if (current()) status.textContent = e.name === 'AbortError' ? '文件准备超时，请关闭后重试'
+      : e.name === 'TypeError' || e.name === 'NetworkError' ? '文件传输中断，请检查网络和电脑连接，返回对话后重试' : e.message;
   } finally { clearTimeout(timeout); }
 }
 const markdownTableState = new WeakMap();
@@ -1684,13 +1851,19 @@ function applyRequestPhase(phase) {
 function frame(data) {
   activityEventTime = activityTimestamp(data.meta);
   const name = data.meta?.name, p = data.payload || {}, near = nearBottom();
+  globalThis.AsHubConversationPresentation.observeCompaction($('messages'), name, p);
   const lifecycle = turnLifecycle(name, turnOutcome);
   // Historical terminals can belong to earlier turns, not the live Stop.
   if (streamReady && lifecycle && !lifecycle.started) settleStop();
+  if (name === 'hub:conversation-history') { receiveConversationHistory(p); return; }
   if (name === 'hub:history-window') {
+    if (pagedHistory || $('messages').querySelector('.history-window')) return;
     const banner = el('div', undefined, 'history-window');
+    banner.hidden = awaitingHistory;
     banner.append(el('span', p.hasEarlier ? '显示最近 12 轮对话' : '处理记录为精简预览'));
-    banner.append(button('查看完整历史与处理记录', () => { fullHistory = true; connectStream(); }, 'text-button'));
+    banner.append(button('查看完整历史与处理记录', () => {
+      if (!pagedHistory && !awaitingHistory) { fullHistory = true; connectStream(); }
+    }, 'text-button'));
     $('messages').append(banner); return;
   }
   if (name === 'hub:branch-switched') {
@@ -1699,7 +1872,7 @@ function frame(data) {
     // A persisted reset can follow this replay's preview notice. Preserve
     // its full-history action, but never carry one across a live branch change.
     const preview = !streamReady && $('messages').querySelector('.history-window');
-    beginSync('syncing', !streamReady); resetMessages();
+    beginSync('syncing', !streamReady); resetMessages({ preserveHistory: true });
     if (preview) $('messages').append(preview);
     renderConnectionStatus(); return;
   }
@@ -1710,6 +1883,7 @@ function frame(data) {
     replayRequestPhase = null;
     if (typeof p.activity === 'boolean' && p.activity !== activity) setActivity(p.activity);
     if (activity && phase !== null) applyRequestPhase(phase);
+    finishHistoryReplay();
     finishSync();
     if (!activity) settleStop();
     scheduleQueue(); refreshProgress(true); controls(); return;
@@ -1811,11 +1985,11 @@ function frame(data) {
   // Storage/restore warnings matter remotely too, but do not end the model turn.
   else if (name === 'ui:error') notice(p.message || '操作未完成，请在电脑端检查');
   else if (name === 'agent:todo') renderTodo(p);
-  else if (name === 'hub:compaction-marker') {
-    $('messages').append(globalThis.AsHubConversationPresentation.renderCompaction(p));
-  } else if (name === 'ui:info') {
-    const presentation=globalThis.AsHubConversationPresentation, stats=presentation.parseCompactionNotice(p.message);
-    if(stats && !presentation.mergeCompactionNotice($('messages'),p.message)) $('messages').append(presentation.renderCompaction(stats));
+  else if (name === 'hub:compaction-marker' || name === 'ui:info') {
+    const presentation = globalThis.AsHubConversationPresentation, root = $('messages');
+    const ts = presentation.activityTimestamp(data.meta)?.iso;
+    if (name === 'hub:compaction-marker') presentation.appendCompaction(root, root, p, 'zh', p.compactedAt ?? ts);
+    else presentation.applyCompactionNotice(root, root, p.message, 'zh', ts);
   }
   else if (name?.includes('tool-') || name?.startsWith('subagent:') || name === 'agent:thinking' || name === 'agent:thinking-chunk') diagnostic(name, p);
   refreshProgress(name?.startsWith('permission:')); scroll(near);
@@ -1828,7 +2002,8 @@ function connectStream({preserveWait = false, reconnecting = false} = {}) {
   closeSource({retainWait: preserveWait});
   if (!session || viewHidden() || !onlineDevice()) return;
   const g = generation, did = device, sid = session;
-  const url = new URL(`api/devices/${encodeURIComponent(did)}/events?session=${encodeURIComponent(sid)}&history=${fullHistory ? 'all' : 'recent'}&viewer=${streamViewer}&attempt=${++streamAttempt}`, base);
+  const legacyFull = fullHistory && !pagedHistory;
+  const url = new URL(`api/devices/${encodeURIComponent(did)}/events?session=${encodeURIComponent(sid)}&history=${legacyFull ? 'all' : 'recent&paged=1'}&viewer=${streamViewer}&attempt=${++streamAttempt}`, base);
   const s = new EventSource(url); source = s;
   const current = () => g === generation && device === did && session === sid && source === s && !viewHidden();
   beginSync(reconnecting ? 'reconnecting' : 'syncing', preserveWait);
@@ -1846,7 +2021,7 @@ function connectStream({preserveWait = false, reconnecting = false} = {}) {
   };
   s.addEventListener('reset', () => {
     if (!current()) return;
-    clearFrameQueue(); beginSync('syncing', !streamReady); resetMessages();
+    clearFrameQueue(); beginSync('syncing', !streamReady); resetMessages({ preserveHistory: true });
   });
   s.onmessage = e => {
     if (!current()) return;
@@ -1882,8 +2057,16 @@ async function openSession(id, fromSidebar = false) {
   renderSessions();
   const pending = storage.get(key('pending')); if (pending) { sending = true; controls(); void checkPending(pending, generation, key('pending')); }
 }
-async function waitRequest(requestId, target = device) {
-  for (let n = 0; n < 30; n++) { const r = await rpc('request-status', { requestId }, target); if (r.state === 'done') return r.result; if (r.state === 'unknown') throw Error(r.error || '结果未知，请先在桌面确认'); await new Promise(r => setTimeout(r, 1000)); }
+async function waitRequest(requestId, target = device, signal) {
+  for (let n = 0; n < 30; n++) {
+    signal?.throwIfAborted();
+    const r = await rpc('request-status', { requestId }, target, signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : undefined);
+    signal?.throwIfAborted();
+    if (r.state === 'done') return r.result;
+    if (r.state === 'unknown') throw Error(r.error || '结果未知，请先在桌面确认');
+    await new Promise(resolve => setTimeout(resolve, 1000));
+  }
+  signal?.throwIfAborted();
   throw Error('请求尚未完成，请刷新会话列表查看');
 }
 // Unconfirmed send updates must not hide an unresolved Stop error. A

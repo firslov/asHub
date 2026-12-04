@@ -3,6 +3,12 @@ import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { unicodeSlice } from "./unicode.js";
 
+// Keep the common wait short enough to reconsider the critical path, but
+// allow an explicit longer deadline for a known wave of independent work.
+export const MODEL_WAIT_MS = 10 * 60_000;
+export const MAX_TASK_WAIT_MS = 20 * 60_000;
+export type TaskWaitUntil = "any" | "all";
+
 export type TaskState = "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
 export interface TaskWatch { id: string; afterRevision?: number; afterState?: TaskState }
 export interface TaskDelivery {
@@ -83,6 +89,7 @@ export const taskTerminal = (state: TaskState) => state !== "queued" && state !=
 export class CollaborationTasks {
   private tasks = new Map<string, CollaborationTask>();
   private taskIdsBySource = new Map<string, Set<string>>();
+  private dispatches = new Map<string, number>();
   private active = new Map<string, string>();
   private chunks = new Set<string>();
   // Live-only: never write uncertainty into a receipt that was saved successfully.
@@ -156,9 +163,21 @@ export class CollaborationTasks {
   private bySource(sourceId: string) {
     return Array.from(this.taskIdsBySource.get(sourceId) ?? [], id => this.get(id)).sort((a, b) => b.createdAt - a.createdAt);
   }
+  // A keyed send can be waiting for the recipient or admission lock before any
+  // durable task exists. Count concurrent same-key calls until each settles.
+  beginDispatch(id: string, projectId: string) {
+    const key = JSON.stringify([projectId, id]);
+    this.dispatches.set(key, (this.dispatches.get(key) ?? 0) + 1);
+    return () => {
+      const left = this.dispatches.get(key)! - 1;
+      if (left) this.dispatches.set(key, left);
+      else this.dispatches.delete(key);
+    };
+  }
+  isDispatching(id: string, projectId: string) { return this.dispatches.has(JSON.stringify([projectId, id])); }
   findDispatch(id: string) {
     const task = this.tasks.get(id);
-    if (!task && fs.existsSync(path.join(this.directory, id + ".json")))
+    if (!task && fs.lstatSync(path.join(this.directory, id + ".json"), { throwIfNoEntry: false }))
       throw new Error("Dispatch receipt unavailable; inspect the original task before retrying");
     return task;
   }
@@ -171,6 +190,10 @@ export class CollaborationTasks {
   queuedTask(sessionId: string, queueId: string | undefined, query: string | undefined) {
     return this.list().find(t => t.recipientId === sessionId && t.state === "queued" &&
       (queueId && t.queueId ? t.queueId === queueId : t.query === query));
+  }
+  activeTaskId(recipient: string) {
+    const id = this.active.get(recipient);
+    return id && this.tasks.get(id)?.state === 'running' ? id : undefined;
   }
   isActive(id: string) { const task = this.get(id); return task.state === "running" && this.active.get(task.recipientId) === id; }
   supplementReceipt(id: string, requestKey: string) {
@@ -327,13 +350,15 @@ export class CollaborationTasks {
   }
   /** Wait for any unseen terminal result; no model wakeups for streamed progress. */
   async waitMany(targets: TaskWatch[], ms = 120000, signal?: AbortSignal,
-    validate: () => void = () => {}, subscribeInvalidation?: (check: () => void) => (() => void), attentionFor?: string, canAttend: (id: string) => boolean = () => true) {
+    validate: () => void = () => {}, subscribeInvalidation?: (check: () => void) => (() => void),
+    attentionFor?: string, canAttend: (id: string) => boolean = () => true, inputPending?: AbortSignal, until: TaskWaitUntil = "any") {
     if (!Array.isArray(targets) || !targets.length || targets.length > 16 ||
         targets.some(t => !t || typeof t.id !== "string" || !t.id ||
           (t.afterRevision !== undefined && (!Number.isSafeInteger(t.afterRevision) || t.afterRevision < 0)) ||
           (t.afterState !== undefined && !taskStates.includes(t.afterState))) ||
         new Set(targets.map(t => t.id)).size !== targets.length) throw new Error("Expected 1–16 unique task IDs with valid cursors");
-    if (!Number.isInteger(ms) || ms < 0 || ms > 120000) throw new Error("waitMs must be 0–120000");
+    if (!Number.isInteger(ms) || ms < 0 || ms > MAX_TASK_WAIT_MS) throw new Error(`waitMs must be 0–${MAX_TASK_WAIT_MS}`);
+    if (until !== "any" && until !== "all") throw new Error('until must be any or all');
     // Copy caller input before waiting; plugins must not mutate authorization targets.
     const watched = targets.map(t => ({ id: t.id, afterRevision: t.afterRevision, afterState: t.afterState }));
     const inspect = () => {
@@ -358,27 +383,34 @@ export class CollaborationTasks {
           .map(n => ({taskId:task.id, requestKey:n.requestKey, state:n.state, mode:n.mode})) : []).slice(0,16);
       return { statuses, changed, attention, settled: statuses.every(s => s.terminal) };
     };
+    const exceptional = (t: ReturnType<CollaborationTasks['status']>) => t.state !== 'completed' ||
+      !t.deliverySubmitted || t.receiptPersisted === false || !!this.get(t.id).delivery?.unresolved.length;
+    const ready = (s: ReturnType<typeof inspect>) => s.settled || s.attention.length > 0 || inputPending?.aborted ||
+      (until === 'any' ? s.changed.length > 0 : s.changed.some(exceptional));
+    let deadlineReached = false;
     let snapshot = inspect();
-    if (ms && !snapshot.changed.length && !snapshot.attention.length && !snapshot.settled) {
+    if (ms && !ready(snapshot)) {
       await new Promise<void>((resolve, reject) => {
         let timer: ReturnType<typeof setTimeout> | undefined;
         let unsubscribe: (() => void) | undefined;
         let done = false;
         const finish = (error?: unknown) => {
           if (done) return; done = true;
-          clearTimeout(timer); this.listeners.delete(check); signal?.removeEventListener("abort", abort); unsubscribe?.();
+          clearTimeout(timer); this.listeners.delete(check); signal?.removeEventListener("abort", abort);
+          inputPending?.removeEventListener('abort', check); unsubscribe?.();
           if (error !== undefined) reject(error); else resolve();
         };
         const check = () => {
-          try { const s = inspect(); if (s.changed.length || s.attention.length || s.settled) finish(); }
+          try { if (ready(inspect())) finish(); }
           catch (e) { finish(e); }
         };
         const abort = () => finish(signal?.reason ?? new Error("Cancelled"));
         this.listeners.add(check); signal?.addEventListener("abort", abort, { once: true });
+        inputPending?.addEventListener('abort', check, { once: true });
         try {
           unsubscribe = subscribeInvalidation?.(check);
           if (done) { unsubscribe?.(); return; }
-          timer = setTimeout(() => finish(), ms);
+          timer = setTimeout(() => { deadlineReached = true; finish(); }, ms);
           check();
         } catch (e) { finish(e); }
       });
@@ -386,7 +418,11 @@ export class CollaborationTasks {
     }
     const results = [];
     let resultChars = 0;
-    for (const status of snapshot.changed) {
+    // If an exception wakes an otherwise quiet batch, put its delivery on
+    // the first page even when several successful reports are large.
+    const changed = until === 'all' && !snapshot.settled
+      ? [...snapshot.changed.filter(exceptional), ...snapshot.changed.filter(t => !exceptional(t))] : snapshot.changed;
+    for (const status of changed) {
       const task = this.get(status.id);
       const result = { ...status, error: task.error === undefined ? undefined : unicodeSlice(task.error, 0, 1000),
         ...(task.error && task.error.length > 1000 ? { errorTruncated: true } : {}),
@@ -402,7 +438,9 @@ export class CollaborationTasks {
     const unseen = new Set(snapshot.changed.map(s => s.id));
     return {
       ...(snapshot.attention.length ? {attention:snapshot.attention} : {}),
-      reason: snapshot.attention.length ? "attention" : snapshot.changed.length ? "changed" : snapshot.settled ? "settled" : "timeout",
+      ...(until === 'all' && deadlineReached && !snapshot.settled ? {deadlineReached:true as const} : {}),
+      reason: snapshot.attention.length ? "attention" : snapshot.changed.length ? "changed" : snapshot.settled ? "settled" :
+        ms && inputPending?.aborted ? 'input' : 'timeout',
       results, hasMore: results.length < snapshot.changed.length,
       statuses: snapshot.statuses,
       cursors: snapshot.statuses.map((status, i) => {

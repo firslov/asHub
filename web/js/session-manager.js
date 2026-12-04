@@ -100,8 +100,9 @@ let _prevActive = "";
 
 effect(() => {
   const active = activeSessionId.value;
+  const changed = _prevActive !== active;
   // Only toggle the previous and new active session — O(1) vs O(n).
-  if (_prevActive && _prevActive !== active) {
+  if (_prevActive && changed) {
     const prev = sessions.get(_prevActive);
     if (prev) {
       // The native scroll event can arrive a frame after the user switches tabs.
@@ -117,29 +118,32 @@ effect(() => {
     // Deferred restored tabs subscribe + replay on first activation only.
     next.activateDeferred?.();
     next.hidden = false;
+    next.restoreHistoryOnReveal?.();
     if (next.scroll?.pendingBottom) forceScrollBottom(next);
   }
   _prevActive = active;
+  // Close after hiding the outgoing view so the preview cannot restore focus
+  // to an attachment in that view. Same-session activation leaves it alone.
+  const previewClosed = changed && globalThis.AsHubFilePreview?.close() === true;
 
-  // Restore input focus after session switch (needed on Windows where
-  // the textarea can lose its editable state during DOM toggling).
+  // Restore lost input focus after the layout settles (including Windows),
+  // without taking focus from a tab, sidebar control, or newly opened modal.
   let focusFrame;
-  if (active) {
-    const input = document.getElementById("query");
-    if (input && !next?.projectWorker && !next?.projectWorkerPending) {
-      // Ensure Electron window has OS focus on Windows
-      if (!document.hasFocus() && window.electronAPI?.focusWindow) {
-        window.electronAPI.focusWindow();
-      }
-      const previousFocus = document.activeElement;
-      focusFrame = requestAnimationFrame(() => {
-        const focused = document.activeElement;
-        // A dialog can reopen with the same DOM node (e.g. the shared model
-        // search). Even if it matches previousFocus, it owns focus now.
-        if (focused?.closest('dialog, [role="dialog"]')) return;
-        if (!input.disabled && focused !== input && (focused === previousFocus || focused === document.body)) input.focus();
-      });
+  const input = active && !next?.projectWorker && !next?.projectWorkerPending ? document.getElementById("query") : null;
+  if (input || previewClosed) {
+    if (input && (document.activeElement === document.body || document.activeElement === input) && !document.hasFocus()) {
+      window.electronAPI?.focusWindow?.();
     }
+    focusFrame = requestAnimationFrame(() => {
+      if (document.activeElement !== document.body) return;
+      if (input && !input.disabled) input.focus({ preventScroll: true });
+      if (!previewClosed || document.activeElement !== document.body) return;
+      const fallback = active ? '#session-tabs .session-tab.active, #sidebar-create, #sidebar-toggle' : '#no-session-cta';
+      for (const control of document.querySelectorAll(fallback)) {
+        control.focus({ preventScroll: true });
+        if (document.activeElement === control) break;
+      }
+    });
   }
 
   // Reset chrome (spinner) when switching to a non-busy session.
@@ -173,13 +177,14 @@ const isTerminal = id => ["terminal", "ash-terminal"].includes(sessionKinds.get(
 let retryCount = 0;
 const MAX_RETRIES = 10;
 
-// Chunks are transient: a reconnect must rebuild from the complete persisted segments.
-const TAIL = { fresh: "all", ready: "all", resync: "all" };
+// Chunks are transient: reconnect from persisted segments. Only known native
+// agent sessions support the bounded transcript and its older-prose endpoint.
+const TAIL = (id) => (sessionKinds.get(id) ?? getSession(id)?.kind) === "agent" ? "recent" : "all";
 const buildSubsParam = () => {
   const parts = [];
   for (const [id, status] of subState) {
     const incremental = isTerminal(id) && status === "ready";
-    parts.push(incremental ? `${id}:0:${terminalCursors.get(id) ?? 0}` : `${id}:${TAIL[status]}`);
+    parts.push(incremental ? `${id}:0:${terminalCursors.get(id) ?? 0}` : `${id}:${TAIL(id)}`);
   }
   return parts.join(",");
 };
@@ -390,7 +395,7 @@ const fetchSessionKinds = fetch("/sessions")
     if (!Array.isArray(list)) return;
     for (const s of list) {
       if (s?.instanceId) {
-        sessionKinds.set(s.instanceId, s.kind ?? "agent");
+        setSessionKind(s.instanceId, s.kind);
         startupWorkerModes.set(s.instanceId, s.projectWorker === true);
       }
     }

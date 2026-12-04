@@ -72,6 +72,7 @@ export class ApplicationExtensionRegistry {
     definitions: ApplicationExtensionDefinition[];
     capabilities?: readonly string[];
     timeoutMs?: number;
+    projectResources?: (pluginId: string) => { id: string; placement?: 'project-progress' }[];
     /** Re-evaluate installed manifests after install/disable/uninstall, without importing disabled code. */
     discover?: () => ApplicationExtensionDefinition[];
   }) {
@@ -118,6 +119,7 @@ export class ApplicationExtensionRegistry {
       ...(d.description ? { description: d.description } : {}),
       ...(d.capabilities ? { capabilities: [...d.capabilities] } : {}), ...(d.ui ? { ui: d.ui } : {}),
       ...(d.pluginId ? { pluginId: d.pluginId, configNamespaces: [...(d.configNamespaces ?? [])] } : {}),
+      ...(d.pluginId && this.options.projectResources ? { projectResources: this.options.projectResources(d.pluginId) } : {}),
       ...(error ? { error } : {}),
     })) };
   }

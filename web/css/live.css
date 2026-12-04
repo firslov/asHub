@@ -2213,6 +2213,61 @@ terminal-view .xterm-viewport { background-color: transparent !important; }
   font-weight: 500;
 }
 
+.session-stream:has(> .conversation-history:not([hidden])) { overflow-anchor: none; }
+.conversation-history { width: 100%; min-width: 0; }
+.conversation-history-controls { text-align: center; padding: .5rem 0 1rem; }
+.conversation-history-button {
+  font: inherit; font-size: var(--fs-xs); color: var(--text-muted);
+  padding: .4rem .75rem; border: 1px solid var(--border-mid); border-radius: var(--radius-pill);
+  background: transparent; cursor: pointer;
+}
+.conversation-history-button[aria-disabled="true"] { opacity: .65; cursor: default; }
+.conversation-history-status { font-size: var(--fs-xs); color: var(--text-muted); text-align: center; }
+.conversation-history-status:empty { display: none; }
+.conversation-history-detail:not([hidden]) {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 0 .6rem;
+  margin-block-start: .25rem;
+}
+.conversation-history-detail .conversation-history-status { text-align: start; }
+.conversation-history-expand:not([hidden]) {
+  display: inline-flex; align-items: center; gap: .45em;
+  min-block-size: 32px; padding: 0 .25rem 0 0; border: 0; border-radius: 4px;
+  font-weight: 500; color: var(--text-muted);
+}
+.conversation-history-expand::after {
+  content: ''; inline-size: .42em; block-size: .42em; flex: none;
+  border: solid currentColor; border-width: 0 1.4px 1.4px 0;
+  transform: translateY(-.13em) rotate(45deg);
+}
+.conversation-history-expand:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+@media (hover: hover) { .conversation-history-expand:not([aria-disabled="true"]):hover { color: var(--accent); } }
+@media (pointer: coarse) { .conversation-history-expand:not([hidden]) { min-block-size: 44px; } }
+.live-wrap .conversation-history .conversation-history-message {
+  min-width: 0; margin-block: .4rem 1.4rem; overflow-wrap: anywhere; animation: none;
+}
+.live-wrap .conversation-history .conversation-history-prose.agent-reply {
+  padding: 0; border: 0; background: none; box-shadow: none; animation: none; transform: none;
+}
+.conversation-history-prose:not(.thinking-formatted) { white-space: pre-wrap; }
+.conversation-history-prose :is(pre, table) { max-width: 100%; overflow-x: auto; }
+.conversation-history-prose pre { white-space: pre; overflow-wrap: normal; }
+.conversation-history-prose table { display: block; }
+.conversation-history-prose img { max-width: 100%; height: auto; }
+.conversation-history-time {
+  display: block; margin-block-start: .35rem; font-size: var(--fs-xs);
+  color: var(--text-muted); font-variant-numeric: tabular-nums;
+}
+.history-activity { margin-block: .15rem .6rem; min-inline-size: 0; color: var(--text-muted); font-size: var(--fs-xs); }
+.history-activity-title { cursor: pointer; padding-block: .4rem; }
+.history-activity-item { margin-block: .4rem; padding: .3rem .65rem; border-inline-start: 1px solid currentColor; }
+.history-activity-name { font-weight: 600; }
+.history-activity-field { margin-block: .25rem; }
+.history-activity-field pre { margin: .15rem 0; max-block-size: 16rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.history-activity-more:not([hidden]) { display: inline-block; min-block-size: 32px; color: var(--accent); cursor: pointer; font-size: inherit; }
+.history-activity-status { margin-inline-start: .45rem; }
+.history-activity :is(summary, button):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (pointer: coarse) { .history-activity :is(summary, button):not([hidden]) { box-sizing: border-box; min-block-size: 44px; } }
+
 /* Kept from the legacy tree block: negative vertical margin on the prefix
    column keeps the 1px guide lines continuous across rows. All other tree
    rules moved to css/panels/tree.css. */

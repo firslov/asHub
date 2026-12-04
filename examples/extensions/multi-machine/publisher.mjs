@@ -5,6 +5,13 @@ import { createHash, createHmac } from 'node:crypto';
 const LIMIT = 6 * 1024 * 1024;
 const error = (message, status = 400) => Object.assign(new Error(message), { status });
 const idPattern = /^[0-9a-f]{4,32}$/;
+const validProjectId = id => typeof id === 'string' && /^[a-zA-Z0-9-]{1,100}$/.test(id);
+// null is an older/unplaced resource; undefined is an invalid explicit placement.
+function placedProject(resource) {
+    if (!Object.hasOwn(resource, 'placement')) return null;
+    const hint = resource.placement;
+    return hint?.kind === 'project-progress' && validProjectId(hint.projectId) ? hint.projectId : undefined;
+}
 export class DevicePublisher {
     opts;
     config = null;
@@ -258,7 +265,7 @@ export class DevicePublisher {
                     void this.execute(m.op, m.args || {}).then(data => this.send(ws, { type: 'response', id: m.id, data }), e => this.send(ws, { type: 'response', id: m.id, status: e.status || 500, error: e.status ? e.message : '本地操作失败' }));
                 }
                 else if (m.type === 'subscribe')
-                    void this.subscribe(ws, m.id, m.session, m.history === "recent");
+                    void this.subscribe(ws, m.id, m.session, m.history === "recent", m.paged === true);
                 else if (m.type === 'unsubscribe') {
                     this.streams.get(m.id)?.abort();
                     this.streams.delete(m.id);
@@ -350,16 +357,53 @@ export class DevicePublisher {
         if (epoch !== this.generation || this.stopped || !this.config || this.config.enabled === false)
             throw error('移动访问授权已变更，请重新确认', 403);
     }
-    async groups(epoch) {
-        const shared = new Set((await this.sessions()).map((s) => s.instanceId));
+    async groups(epoch, withProgress = false) {
+        // Optional discovery only. Views and browse actions still go through
+        // the existing session-bound, before/after-checked resource channel.
+        const catalog = withProgress && this.opts.access ? await this.local('/api/plugin-resource-catalog').catch(() => []) : [];
+        const shared = new Map((await this.sessions()).map(s => [s.instanceId, s.projectId]));
         const groups = await this.local('/api/projects');
         this.current(epoch);
+        const placed = new Map(), legacy = new Map(), summaryIds = new Map();
+        for (const e of Array.isArray(catalog) ? catalog : []) {
+            if (!shared.has(e?.sessionId)) continue;
+            const {pluginId,resourceId,sessionId}=e;
+            if (typeof pluginId !== 'string' || !/^[a-z0-9][a-z0-9-]{0,79}$/.test(pluginId) || typeof resourceId !== 'string' || !/^[a-z][a-z0-9-]{0,79}$/.test(resourceId)) continue;
+            const source = {pluginId,resourceId,sessionId};
+            let index = legacy, key = resourceId;
+            const projectId = placedProject(e);
+            if (projectId === undefined) continue;
+            if (projectId !== null) {
+                source.placement = {kind:'project-progress',projectId};
+                if (typeof e.summaryResourceId === 'string') summaryIds.set(source,e.summaryResourceId);
+                index = placed; key = projectId;
+            } else if (!resourceId.startsWith('progress-')) continue;
+            key = JSON.stringify([key, sessionId]);
+            if (!index.has(key)) index.set(key, []);
+            index.get(key).push(source);
+        }
         return groups.map((p) => {
             const sessionIds = p.sessionIds.filter((id) => shared.has(id));
             const members = new Set(sessionIds);
-            return { id: p.id, name: p.name, sessionIds,
+            const progressSources = placed.size || legacy.size ? sessionIds.flatMap(s => {
+                if (shared.get(s) !== undefined && shared.get(s) !== p.id) return [];
+                return [...(placed.get(JSON.stringify([p.id,s])) || []), ...(legacy.get(JSON.stringify([`progress-${p.id}-${s}`,s])) || [])];
+            }) : [];
+            const hints = Array.isArray(p.activities) ? p.activities.filter(a => members.has(a?.sessionId) && (shared.get(a.sessionId) === undefined || shared.get(a.sessionId) === p.id)) : [];
+            // A summary belongs to a particular resource AND coordinator. Never
+            // forward labels, member IDs, request IDs or private decision totals.
+            const sources = progressSources.map(source => {
+                const board = summaryIds.get(source); if (!board) return source;
+                const matches = hints.filter(a=>a.pluginId===source.pluginId && a.sessionId===source.sessionId && a.progress?.resourceId===board);
+                if (matches.length !== 1) return source;
+                const n=matches[0].progress, valid=v=>Number.isSafeInteger(v)&&v>=0&&v<=1_000_000;
+                if (!valid(n.running) || !valid(n.confirmation)) return source;
+                const confirmation=(Array.isArray(n.approvalSessions)?n.approvalSessions:[]).reduce((sum,b)=>sum+(b && members.has(b.sessionId) && (shared.get(b.sessionId)===undefined || shared.get(b.sessionId)===p.id) && valid(b.count)?b.count:0),0);
+                return {...source, progress:{running:n.running,confirmation:confirmation<=n.confirmation?confirmation:0}};
+            });
+            return { id: p.id, name: p.name, sessionIds, ...(sources.length ? {progressSources:sources} : {}),
                 pinnedSessionIds: (p.pinnedSessionIds ?? []).filter((id) => members.has(id)),
-                ...(Array.isArray(p.activities) ? { activities: p.activities.filter((a) => members.has(a.sessionId)).map((a) => ({ id: a.id, sessionId: a.sessionId, label: a.label, state: a.state })) } : {}) };
+                ...(Array.isArray(p.activities) ? { activities: hints.filter(a=>!a.progress).map(a=>({id:a.id,sessionId:a.sessionId,label:a.label,state:a.state})) } : {}) };
         })
             .filter((p) => p.sessionIds.length);
     }
@@ -459,8 +503,18 @@ export class DevicePublisher {
         const epoch = this.generation;
         const access = this.access;
         const archivedHistory = !!(this.opts.access && typeof access?.archivedSessions === 'function' && typeof access?.archivedHistory === 'function');
+        const conversationHistory = !!(this.opts.access && typeof access?.conversationHistory === 'function');
         if (op === 'capabilities')
-            return { composerInputs: true, projects: true, tasks: true, artifacts: true, imageResources: true, thinking: true, queue: true, steering: true, queueActions: true, sessionNetwork: true, sessionDelete: true, pluginResources: true, archivedHistory };
+            return { composerInputs: true, projects: true, tasks: true, artifacts: true, imageResources: true, thinking: true, queue: true, steering: true, queueActions: true, sessionNetwork: true, sessionDelete: true, pluginResources: true, archivedHistory, conversationHistory };
+        if (op === 'conversation-history') {
+            if (!conversationHistory) throw error('该设备不支持聊天历史分页', 404);
+            if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).some(k => !['session','mode','cursor'].includes(k)))
+                throw error('历史读取参数无效');
+            const data = await access.conversationHistory(args.session, args.mode, args.cursor);
+            this.current(epoch);
+            if (Buffer.byteLength(JSON.stringify(data)) > 256 * 1024) throw error('历史结果过大', 413);
+            return data;
+        }
         if (op === 'archived-sessions' || op === 'archived-history') {
             if (!archivedHistory) throw error('该设备不支持读取归档历史', 403);
             if (!args || typeof args !== 'object' || Array.isArray(args)) throw error('归档读取参数无效');
@@ -481,7 +535,7 @@ export class DevicePublisher {
             return this.local(route, args.action === 'start' ? {revision:args.revision, data:args.data, mimeType:args.mimeType} : undefined, false, {start:'POST',status:'GET',cancel:'DELETE'}[args.action]);
         }
         if (op === 'project-groups')
-            return this.groups(epoch);
+            return this.groups(epoch, args?.progress === true);
         if (op === 'project-tasks')
             return this.projectTasks(args, epoch);
         if (op === 'sessions') {
@@ -541,39 +595,54 @@ export class DevicePublisher {
         if (op === 'plugin-resource') {
             if (typeof args.pluginId !== 'string' || !/^[a-z0-9][a-z0-9-]{0,79}$/.test(args.pluginId) || typeof args.resourceId !== 'string' || !/^[a-z][a-z0-9-]{0,79}$/.test(args.resourceId))
                 throw error('Invalid plugin resource');
-            const check = async () => {
-                await this.session(session.instanceId);
+            if (args.projectId !== undefined && !validProjectId(args.projectId)) throw error('Invalid project scope');
+            const unavailable = () => error('Plugin resource unavailable', 403);
+            const binding = async currentSession => {
                 this.current(epoch);
                 const catalog = await this.local('/api/plugin-resource-catalog');
                 this.current(epoch);
-                if (!catalog.some((e) => e.pluginId === args.pluginId && e.resourceId === args.resourceId && e.sessionId === session.instanceId))
-                    throw error('Plugin resource unavailable', 403);
+                const resource = catalog.find(e => e.pluginId === args.pluginId && e.resourceId === args.resourceId && e.sessionId === session.instanceId);
+                if (!resource) throw unavailable();
+                const declared = placedProject(resource);
+                if (declared === undefined) throw unavailable();
+                const project = declared ?? args.projectId ?? null;
+                if (project === null) return null; // A normal conversation resource has no project requirement.
+                if (args.projectId !== undefined && args.projectId !== project || declared === null && args.resourceId !== `progress-${project}-${session.instanceId}`) throw unavailable();
+                if (currentSession.projectId === undefined) {
+                    // Older session catalogs only expose membership in their project groups.
+                    const projects = await this.local('/api/projects'); this.current(epoch);
+                    if (!projects.some(p => p.id === project && p.sessionIds.includes(session.instanceId))) throw unavailable();
+                } else if (currentSession.projectId !== project) throw unavailable();
+                return project;
             };
-            await check();
+            const project = await binding(session);
+            const check = async () => { if (await binding(await this.session(session.instanceId)) !== project) throw unavailable(); };
+            if (project !== null && args.body !== undefined && (args.body?.action !== 'browse' || args.body.confirm)) throw error('协作进度仅支持浏览', 403);
             const route = `/api/plugin-resources/${args.pluginId}/${args.resourceId}?remoteSession=${session.instanceId}`;
             for (const [key, value] of this.resourceViews)
                 if (value.expires < Date.now() || value.epoch !== epoch)
                     this.resourceViews.delete(key);
             if (args.receipt !== undefined) {
                 const cached = this.resourceViews.get(this.config.deviceId + ':' + args.receipt);
-                if (!cached || cached.session !== session.instanceId || cached.pluginId !== args.pluginId || cached.resourceId !== args.resourceId)
+                if (!cached || cached.session !== session.instanceId || cached.pluginId !== args.pluginId || cached.resourceId !== args.resourceId || cached.project !== project)
                     throw error('操作结果已过期，请重新打开面板核对', 409);
-                await check();
+                // No asynchronous step between the live binding and this in-memory lookup.
                 return cached.value;
             }
             const run = async () => {
-                await check();
+                // A queued action must revalidate at execution; a direct GET already did so.
+                if (args.body !== undefined) await check();
                 const result = await this.local(route, args.body);
                 await check();
                 if (args.body === undefined)
                     return result;
                 if (this.resourceViews.size >= 100)
                     this.resourceViews.delete(this.resourceViews.keys().next().value);
-                this.resourceViews.set(this.config.deviceId + ':' + args.requestId, { epoch, expires: Date.now() + 300000, session: session.instanceId, pluginId: args.pluginId, resourceId: args.resourceId, value: result });
+                this.resourceViews.set(this.config.deviceId + ':' + args.requestId, { epoch, expires: Date.now() + 300000, session: session.instanceId, pluginId: args.pluginId, resourceId: args.resourceId, project, value: result });
                 return { resourceReceipt: args.requestId };
             };
             // Keep durable exactly-once receipts, without writing private memory views to the journal.
-            return args.body === undefined ? run() : this.once(args.requestId, op, { session: session.instanceId, pluginId: args.pluginId, resourceId: args.resourceId, body: args.body }, run);
+            return args.body === undefined ? run() : this.once(args.requestId, op, { session: session.instanceId, pluginId: args.pluginId, resourceId: args.resourceId, body: args.body, ...(project !== null ? {project} : {}) }, run);
         }
         if (op === 'image-resource') {
             if (typeof args.id !== 'string' || !/^[a-f0-9]{64}$/.test(args.id))
@@ -729,10 +798,10 @@ export class DevicePublisher {
         this.operations.set(key, task);
         return entry;
     }
-    subscribe(ws, id, sessionId, recent = false) {
-        return this.track(this.subscriptions, () => this.subscribeRequest(ws, id, sessionId, recent));
+    subscribe(ws, id, sessionId, recent = false, paged = false) {
+        return this.track(this.subscriptions, () => this.subscribeRequest(ws, id, sessionId, recent, paged));
     }
-    async subscribeRequest(ws, id, sessionId, recent = false) {
+    async subscribeRequest(ws, id, sessionId, recent = false, paged = false) {
         if (!this.accepting || this.stopped) {
             this.send(ws, { type: 'end', id });
             return;
@@ -748,7 +817,7 @@ export class DevicePublisher {
             await this.session(sessionId);
             if (c.signal.aborted || ws.readyState !== WebSocket.OPEN)
                 return;
-            const r = this.opts.access ? await this.access.events(sessionId, recent, c.signal) : await fetch(this.localUrl + `/events?subs=${sessionId}:all${recent ? "&view=mobile" : ""}`, { headers: this.headers(), signal: c.signal });
+            const r = this.opts.access ? await this.access.events(sessionId, recent, c.signal, recent && paged && typeof this.access.conversationHistory === 'function') : await fetch(this.localUrl + `/events?subs=${sessionId}:all${recent ? "&view=mobile" : ""}`, { headers: this.headers(), signal: c.signal });
             if (!r.ok || !r.body)
                 throw Error('stream unavailable');
             const reader = r.body.getReader(), decoder = new TextDecoder();

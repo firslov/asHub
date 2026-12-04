@@ -21,17 +21,39 @@ export type SessionKind = "agent" | "antigravity" | "terminal" | "ash-terminal";
 export interface BackgroundModelSelection { provider: string; model: string }
 export interface BackgroundModelEndpoint { identity: string; origin: string }
 
+export interface ConversationDispatchScope {
+  taskId: string;
+  projectId: string;
+  projectRoot?: string;
+  memberCwd?: string;
+  memberProfile?: string;
+  readOnly: boolean;
+}
+
+export interface DispatchReceipt {
+  taskId: string;
+  sourceId: string;
+  recipientId: string;
+  state: import('../collaboration.js').TaskState;
+  requestKey?: string;
+  projectId?: string;
+  messageDigest: string;
+}
+
 export interface ConversationAccess {
   signal?(id: string, requestKey: string, message?: string, signal?: AbortSignal): Promise<unknown>;
   supplement?(id: string, requestKey: string, message?: string, signal?: AbortSignal): Promise<unknown>;
-  waitTasks(targets: import("../collaboration.js").TaskWatch[], waitMs?: number, signal?: AbortSignal): Promise<unknown>;
+  waitTasks(targets: import("../collaboration.js").TaskWatch[], waitMs?: number, signal?: AbortSignal, inputPending?: AbortSignal,
+    until?: import("../collaboration.js").TaskWaitUntil): Promise<unknown>;
+  /** A recipient can inspect its own running assignment, not the sender's ledger. */
+  assignmentReceipt?(taskId: string, signal?: AbortSignal): DispatchReceipt;
   deliver(id: string, delivery: import("../collaboration.js").TaskDelivery, signal?: AbortSignal): Promise<unknown>;
   task(id: string, offset?: number, waitMs?: number, signal?: AbortSignal): Promise<unknown>;
   list(): unknown;
   read(id: string, limit: number, signal?: AbortSignal): Promise<unknown>;
   send(id: string, message: string, signal?: AbortSignal, requestKey?: string,
-    guard?: { admit(): void; externalSend(): void }): Promise<unknown>;
-  dispatchReceipt?(input: { taskId?: string; requestKey?: string }, signal?: AbortSignal): unknown;
+    guard?: { admit(scope: ConversationDispatchScope): void; externalSend(scope: ConversationDispatchScope): void }): Promise<unknown>;
+  dispatchReceipt?(input: { taskId?: string; requestKey?: string }, signal?: AbortSignal): DispatchReceipt | null;
 }
 
 export interface CollaborationTurn {
@@ -94,7 +116,7 @@ export type CompactionStrategyHook = (
     contextWindow?(): number;
     contextKey?(): string;
     signal?: AbortSignal;
-    summarize?(messages: Array<{ role: string; content: string }>): Promise<string>;
+    summarize?(messages: Array<{ role: string; content: string }>, maxTokens: number): Promise<string>;
   },
   opts: unknown,
   next: (opts: unknown) => unknown,

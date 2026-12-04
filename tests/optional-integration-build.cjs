@@ -59,7 +59,7 @@ test('build skips excluded TS inputs and leaves no old modules, assets, or kerne
   const { root, write, read, exists } = fixture(t);
   write('tsconfig.json', JSON.stringify({ compilerOptions: { module: 'ES2022', rootDir: 'src', outDir: 'dist', types: [] }, include: ['src/**/*.ts'] }));
   write('src/main.ts', 'export const value = 1;');
-  const workflows = ['workflows/debug-workflow.py', 'workflows/python-workflow.py'];
+  const workflows = ['workflows/debug-workflow.py', 'workflows/python-workflow.py', 'workflows/metric-citations.py', 'workflows/evidence-check.py'];
   for (const workflow of workflows) write(`src/${workflow}`, fs.readFileSync(path.join(__dirname, '../src', workflow)));
   write('src/builtin-plugins/sample/integration.ts', 'export const integration = 1;');
   write('src/builtin-plugins/sample/assets/sample.txt', 'asset');

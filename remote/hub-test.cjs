@@ -34,7 +34,11 @@ const { once } = require('node:events');
   const body = { username: 'hub-integration', password: 'hub integration password', create: true, roots: [e.dir], deviceName: 'Integration' };
   const enrolled=await (await fetch(remote+'api/device/enroll',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
   saved=JSON.stringify({...enrolled,roots:body.roots.map(r=>fs.realpathSync(r)),deviceName:body.deviceName});const vault=new Map();
-  const hub = e.hub().startHub({ host: '127.0.0.1', port: 0, webRoot: path.join(root, 'web'), makeBridge: o => new TestBridge(o), pluginSecretStore:{read:k=>vault.get(k)||null,write:(k,v)=>vault.set(k,v)}, remoteSecretStore: { read: () => saved, write: value => { saved = value; } } });
+  const currentHost = fs.realpathSync(root) === fs.realpathSync(path.join(__dirname, '..'));
+  const historyHub = currentHost
+    ? e.load('src/hub.ts', 'export const historyCheck = {startHub, _replayOwners, rebuildReplay, publishCompaction};').historyCheck
+    : e.hub();
+  const hub = historyHub.startHub({ host: '127.0.0.1', port: 0, webRoot: path.join(root, 'web'), makeBridge: o => new TestBridge(o), pluginSecretStore:{read:k=>vault.get(k)||null,write:(k,v)=>vault.set(k,v)}, remoteSecretStore: { read: () => saved, write: value => { saved = value; } } });
   await once(hub.server, 'listening'); const local = `http://127.0.0.1:${hub.server.address().port}`;
   const headers = { Authorization: 'Bearer test-local-token', 'X-Ashub-Local': '1', 'Content-Type': 'application/json' };
   async function call(route, body, cookie) {
@@ -125,7 +129,10 @@ const { once } = require('node:events');
     const largeQuery = '助手长消息：' + '内容🌐'.repeat(22000);
     await rpc('submit', { session: sid, query: largeQuery, requestId: 'submit-hub-large-replay' });
     await wait(async () => (await rpc('request-status', { requestId: 'submit-hub-large-replay' })).state === 'done');
-    const replay = await fetch(remote + `api/devices/${device}/events?session=${sid}&history=recent`, { headers: { Cookie: cookie }, signal: AbortSignal.timeout(8000) });
+    // Old publishers ignore the new browser's opt-in and preserve legacy replay.
+    // With a current publisher, also test clients that do not send the opt-in.
+    const legacyOptIn = sessionCapabilities.conversationHistory ? '' : '&paged=1';
+    const replay = await fetch(remote + `api/devices/${device}/events?session=${sid}&history=recent${legacyOptIn}`, { headers: { Cookie: cookie }, signal: AbortSignal.timeout(8000) });
     assert(replay.ok && replay.body, 'reopen the conversation over the gateway');
     reader = replay.body.getReader();
     const decoder = new TextDecoder();
@@ -164,6 +171,84 @@ const { once } = require('node:events');
       method: 'POST', headers: { Origin: 'http://127.0.0.1', Cookie: auth, 'Content-Type': 'application/json' },
       body: JSON.stringify({ op, args }),
     });
+    if (currentHost) {
+      assert(sessionCapabilities.conversationHistory, 'current desktop advertises conversation history pagination');
+      const session = historyHub._replayOwners.get(sid);
+      const rows = Array.from({length: 52}, (_, i) => ({ role: i % 2 ? 'assistant' : 'user',
+        content: i === 26 ? `正文 ${i} ` + '长消息🌐'.repeat(12000) : `正文 ${i}` }));
+      const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/hZkAAAAASUVORK5CYII=';
+      rows[48].content = [{type:'image_url', image_url:{url:'data:image/png;base64,'+png}}];
+      const savedOutput = 'saved tool output 🧪\n'.repeat(2800) + 'original tail';
+      const savedCall = {id:'saved-history-fixture', type:'function', function:{name:'read_file', arguments:'{"path":"fixture.txt"}'}};
+      const toolMessages = [{role:'assistant', tool_calls:[savedCall]}, {role:'tool', tool_call_id:savedCall.id, content:savedOutput}];
+      const idList = await session.store.appendMessages([...rows.slice(0, 27), ...toolMessages, ...rows.slice(27)]);
+      const ids = [...idList.slice(0, 27), ...idList.slice(29)];
+      // The older result has no replay frame. It must travel through the
+      // publisher's signed journal cursor, not the live SSE projection.
+      await historyHub.rebuildReplay(session, rows, ids);
+      const bounded = await fetch(remote + `api/devices/${device}/events?session=${sid}&history=recent&paged=1`,
+        { headers: {Cookie: cookie}, signal: AbortSignal.timeout(8000) });
+      assert(bounded.ok && bounded.body, 'paged mobile subscription');
+      reader = bounded.body.getReader();
+      const pending = new TextDecoder();
+      let wire = '';
+      const until = async marker => {
+        while (!wire.includes(marker)) {
+          const next = await reader.read();
+          if (next.done) break;
+          wire += pending.decode(next.value, {stream:true});
+        }
+        assert(wire.includes(marker), 'expected SSE marker ' + marker);
+      };
+      await until('hub:replay-done');
+      assert(wire.includes('正文 51') && !wire.includes('hub:history-window') && !wire.includes('正文 26'), 'older prose is not part of the recent subscription');
+      assert(!wire.includes('saved tool output'), 'older tool output is not part of the first subscription');
+      const metadata = wire.split('\n').filter(l => l.startsWith('data: ')).map(l => JSON.parse(l.slice(6)))
+        .find(event => event.meta?.name === 'hub:conversation-history').payload;
+      assert(metadata.context.length === 24 && metadata.context[0].id === ids[28], 'first screen has exactly 24 original messages');
+      const imageCursor = metadata.context.find(r => r.id === ids[48]).images[0];
+      const image = await rpc('conversation-history', {session:sid, mode:'detail', cursor:imageCursor});
+      assert(image.image?.data === png, 'image-only message uses a scoped lazy cursor');
+      const first = await rpc('conversation-history', {session:sid, mode:'before', cursor:metadata.before});
+      assert(first.messages.length === 16 && first.before, 'bounded first page and next cursor');
+      const original = first.messages.find(r => r.id === ids[26]);
+      assert(original?.more, 'long original has a detail cursor');
+      let assembled = original.text, more = original.more;
+      while (more) {
+        const part = await rpc('conversation-history', {session:sid, mode:'detail', cursor:more});
+        assembled += part.text; more = part.more;
+      }
+      assert(assembled === rows[26].content, 'bounded detail reads recover the exact Unicode original');
+      const saved = first.messages.find(r => r.id === ids[27])?.activity;
+      assert(saved?.count === 1, 'the older reply has a folded activity cursor');
+      const historyDetail = cursor => rpc('conversation-history', {session:sid, mode:'detail', cursor});
+      const {records:[record]} = await historyDetail(saved.cursor);
+      assert(record.name === 'read_file' && record.input.text === savedCall.function.arguments, 'saved tool name and arguments survive RPC');
+      assert(record.output.more, 'older tool results use bounded detail reads');
+      let toolOutput = record.output.text, toolMore = record.output.more;
+      while (toolMore) {
+        const part = await historyDetail(toolMore);
+        toolOutput += part.text; toolMore = part.more;
+      }
+      assert(toolOutput === savedOutput, 'paged tool details recover the exact Unicode result');
+      await session.store.appendCompaction(ids[50], 4400);
+      await historyHub.publishCompaction(session, session.store.buildMessages());
+      await until('hub:compaction-marker');
+      const older = await rpc('conversation-history', {session:sid, mode:'before', cursor:first.before});
+      assert(older.messages[0].text === '正文 0', 'pre-compaction cursor still reads original text after compaction');
+      const afterCompaction = await historyDetail(saved.cursor);
+      assert(afterCompaction.records[0]?.id === record.id && afterCompaction.records[0].output.text === record.output.text,
+        'compaction preserves the older tool cursor');
+      wire = '';
+      session.store.setActiveLeaf(ids[25]);
+      await historyHub.rebuildReplay(session, rows.slice(0,26), ids.slice(0,26));
+      await until('hub:replay-done');
+      assert(wire.includes('hub:branch-switched') && wire.includes('hub:conversation-history') && wire.includes('正文 25') && !wire.includes('正文 51'), 'branch rebuild stays bounded and replaces the old branch');
+      assert((await rpcReply('conversation-history', {session:sid, mode:'before', cursor:first.before})).status === 409, 'branch switch invalidates the old cursor');
+      assert((await rpcReply('conversation-history', {session:sid, mode:'detail', cursor:saved.cursor})).status === 409, 'branch switch invalidates old tool cursors too');
+      await reader.cancel(); reader = undefined;
+      console.log('PASS conversation history: paged replay, saved tool arguments and results, Unicode detail, live compaction and stale branch cursors');
+    }
     const archivedHistory = sessionCapabilities.archivedHistory === true;
     if (fs.realpathSync(root) === fs.realpathSync(path.join(__dirname, '..')))
       assert(archivedHistory, 'new scoped Hub advertises archivedHistory');

@@ -24,12 +24,34 @@ request yields, so a slow replay cannot lose events or reorder the stream. Slow
 consumers have bounded live backlog and a drain deadline; closing them does not
 block another client or conversation. Branch rebuilds use the same writer.
 
-This change reduces recurring disk I/O and pending serialized copies. Full
-conversation history is still retained in the existing session structures and
-current desktop replay semantics remain intact; it does not introduce a new
-on-disk database, evict history or silently shorten context. Indexed cold-history
-paging can be introduced separately once the same rewind and reconnect contracts
-are verified against it.
+### Desktop and remote conversation window
+
+Model compaction appends a presentation marker to the existing replay; it does
+not replace the rendered conversation or expire an older-message cursor. A real
+rewind, fork, or context drop still replaces the branch and invalidates cursors.
+Native agent tabs initially show the latest 24 visible user/assistant messages
+from the current branch, including image-only user messages. Live messages can
+append normally. Reconnects refresh the latest window without discarding
+already-read earlier pages when the refreshed window overlaps the loaded range.
+A bounded diagnostic replay is independent of this window: it takes up to 320
+frames and 256 KiB of recent activity, with small nearby checkpoint markers and
+still-pending permission requests retained separately. Original text is never
+reconstructed from the model's compacted prompt.
+
+Each `View earlier messages` request prepends at most 16 messages. The reader
+can load more of a long message or view its stored images via signed chunk
+cursors scoped to the current branch and host process. The in-memory predecessor
+index is built when the existing journal is hydrated and updated on append;
+paging does not scan past tool results or start a model. Saved tool results
+are indexed on the same branch, independently of recent SSE and compaction.
+Open a collapsed activity section to fetch up to 12 records with short text
+previews, then read arguments or output in chunks. Unpersisted starts, SSE-only
+activity, and tool images are not reconstructed from journal text. Only proved
+closed text-log overlaps are removed from recent replay; richer and unbound
+SSE activity keeps its existing presentation. Cold disk restore is unchanged.
+The remote web client opts in and uses the existing shared conversation grant.
+Old publishers and clients keep their legacy transport modes; archived history
+remains a separate read-only view.
 
 Verification: `tests/replay-writer.cjs`, `tests/replay-recovery.cjs`,
 `tests/sse-writer.cjs`, `tests/http-replay-flow.cjs`, and the existing history,

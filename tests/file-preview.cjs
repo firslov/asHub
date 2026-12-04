@@ -22,6 +22,17 @@ test('untrusted senders, malformed requests and executable associations cannot l
    const h=host();await assert.rejects(performFileAction(h.api,{}, {session:'aaaaaa',path:name,action:'open'}));assert.equal(h.calls.length,1,name);
  }
 });
+test('native capability lookup and opening use the same resolved file policy',async()=>{
+ for(const [resolved,allowed] of [['chart.SVG',false],['index.html',false],['result.PDF',true]]) {
+   const effects=[];const h=host({resolve:async()=>'/workspace/'+resolved,shell:{openPath:async p=>{effects.push(p);return '';},showItemInFolder:()=>effects.push('reveal')}});
+   const request={session:'aaaaaa',path:'workspace-alias'};
+   assert.equal(await performFileAction(h.api,{}, {...request,action:'canOpen'}),allowed);
+   assert.deepEqual(effects,[],'query does not launch or reveal');
+   if(allowed) await performFileAction(h.api,{}, {...request,action:'open'});
+   else await assert.rejects(performFileAction(h.api,{}, {...request,action:'open'}));
+   assert.equal(effects.length,Number(allowed));
+ }
+});
 test('permission changes and native launch failures are surfaced',async()=>{
  let checks=0; const h=host({trusted:()=>++checks===1});
  await assert.rejects(performFileAction(h.api,{}, {session:'aaaaaa',path:'a.pdf',action:'open'}));assert.equal(h.calls.length,1);
@@ -30,9 +41,10 @@ test('permission changes and native launch failures are surfaced',async()=>{
  const native=host({shell:{openPath:async()=> 'No associated application'}});
  await assert.rejects(performFileAction(native.api,{}, {session:'aaaaaa',path:'a.docx',action:'open'}),/No associated/);
 });
-test('remote and desktop ship identical preview hosts and renderers',()=>{
+test('remote and desktop ship identical preview hosts and renderers',t=>{
+ const publicDir=path.join(root,'remote/public');
+ if(!fs.existsSync(publicDir)) return t.skip('remote/public is absent');
  for(const [file,dir] of [['file-preview.js','js'],['file-preview-renderers.js','js'],['file-preview.css','css']]) {
-  const remote=path.join(root,'remote/public',file);
-  if(fs.existsSync(remote)) assert.equal(fs.readFileSync(remote,'utf8'),fs.readFileSync(path.join(root,'web',dir,file),'utf8'));
+  assert.equal(fs.readFileSync(path.join(publicDir,file),'utf8'),fs.readFileSync(path.join(root,'web',dir,file),'utf8'));
  }
 });
